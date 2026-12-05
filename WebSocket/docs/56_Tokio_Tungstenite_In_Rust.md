@@ -175,12 +175,13 @@ async fn handle_client(
     });
 
     // Handle incoming messages
+    let recv_peer = peer_addr.clone();
     let mut recv_task = tokio::spawn(async move {
         while let Some(result) = ws_receiver.next().await {
             match result {
                 Ok(msg) => {
                     if let Ok(text) = msg.to_text() {
-                        let broadcast_msg = format!("{}: {}", peer_addr, text);
+                        let broadcast_msg = format!("{}: {}", recv_peer, text);
                         if tx.send(broadcast_msg).is_err() {
                             break;
                         }

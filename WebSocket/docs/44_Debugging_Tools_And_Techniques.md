@@ -81,6 +81,7 @@ Rust applications can be debugged with GDB/LLDB, but Rust-specific tools provide
 #include <arpa/inet.h>
 #include <openssl/sha.h>
 #include <openssl/bio.h>
+#include <openssl/buffer.h>
 #include <openssl/evp.h>
 #include <time.h>
 #include <errno.h>
@@ -512,7 +513,7 @@ async fn handle_connection(stream: TcpStream, addr: SocketAddr) {
                     Message::Close(frame) => {
                         if let Some(cf) = frame {
                             info!(
-                                code = cf.code.into(),
+                                code = u16::from(cf.code),
                                 reason = %cf.reason,
                                 "Received close frame from {}",
                                 addr
@@ -863,7 +864,7 @@ async fn handle_connection_with_stats(
                     
                     Message::Close(frame) => {
                         if let Some(cf) = frame {
-                            info!(code = cf.code.into(), reason = %cf.reason, "Close received");
+                            info!(code = u16::from(cf.code), reason = %cf.reason, "Close received");
                         }
                         let _ = write.send(Message::Close(None)).await;
                         break;

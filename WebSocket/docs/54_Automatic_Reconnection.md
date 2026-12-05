@@ -47,6 +47,7 @@ delay = min(initial_delay * (multiplier ^ attempt), max_delay) + jitter
 #include <queue>
 #include <memory>
 #include <iostream>
+#include <thread>
 
 class WebSocketReconnector {
 private:

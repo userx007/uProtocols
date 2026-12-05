@@ -237,6 +237,7 @@ use tokio_tungstenite::{connect_async, tungstenite::protocol::Message};
 use futures_util::{StreamExt, SinkExt};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 struct WAMPClient {
     realm: String,
@@ -365,19 +366,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Connected to WAMP router");
     
     let (mut write, mut read) = ws_stream.split();
-    let mut client = WAMPClient::new("realm1");
+    let client = Arc::new(Mutex::new(WAMPClient::new("realm1")));
     
     // Send HELLO message
-    let hello = client.create_hello();
+    let hello = client.lock().unwrap().create_hello();
     write.send(Message::Text(hello.to_string())).await?;
     
-    // Message processing loop
+    // Message processing loop (shares the client with the main task)
+    let reader_client = Arc::clone(&client);
     tokio::spawn(async move {
         while let Some(msg) = read.next().await {
             match msg {
                 Ok(Message::Text(text)) => {
                     if let Ok(parsed) = serde_json::from_str::<Value>(&text) {
-                        client.handle_message(parsed);
+                        reader_client.lock().unwrap().handle_message(parsed);
                     }
                 }
                 Ok(Message::Close(_)) => {
@@ -397,18 +399,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
     
     // Subscribe to a topic
-    let subscribe_msg = client.create_subscribe("com.myapp.events");
+    let subscribe_msg = client.lock().unwrap().create_subscribe("com.myapp.events");
     write.send(Message::Text(subscribe_msg.to_string())).await?;
     
     // Publish an event
-    let publish_msg = client.create_publish(
+    let publish_msg = client.lock().unwrap().create_publish(
         "com.myapp.events",
         json!(["Hello from Rust!"])
     );
     write.send(Message::Text(publish_msg.to_string())).await?;
     
     // Call a remote procedure
-    let call_msg = client.create_call(
+    let call_msg = client.lock().unwrap().create_call(
         "com.myapp.add",
         json!([42, 23])
     );

@@ -1,6 +1,8 @@
-use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use std::cell::UnsafeCell;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::thread;
 
 // WebSocket message structure
 #[derive(Clone, Debug)]
@@ -9,131 +11,102 @@ pub struct WebSocketMessage {
     pub connection_id: usize,
 }
 
-// Lock-free queue node
+/// Panics instead of causing undefined behaviour when a "single thread only"
+/// side of a queue is entered concurrently. Costs one atomic swap per call.
+struct SingleThreadGuard<'a>(&'a AtomicBool);
+
+impl<'a> SingleThreadGuard<'a> {
+    fn enter(flag: &'a AtomicBool, what: &str) -> Self {
+        if flag.swap(true, Ordering::Acquire) {
+            panic!("{what} called concurrently - this side supports one thread only");
+        }
+        SingleThreadGuard(flag)
+    }
+}
+
+impl Drop for SingleThreadGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+// ============ LOCK-FREE MPSC QUEUE (Vyukov) ============
+//
+// Producers publish with ONE atomic swap on `head` and then link the previous
+// node to the new one (wait-free). The consumer only touches `tail`, which is
+// private to it. A producer's last access to a node is the store into its
+// `next` pointer, and the consumer frees a node only after it has seen a
+// non-null `next` - so nodes can be freed immediately with no ABA problem and
+// no use-after-free (the classic Michael-Scott queue cannot do this safely
+// without hazard pointers or epochs).
+//
+// Between a producer's swap and its `next` store the queue may look empty to
+// the consumer even though an element is "in flight"; the consumer simply
+// polls again.
+
 struct QueueNode {
     message: Option<WebSocketMessage>,
     next: AtomicPtr<QueueNode>,
 }
 
 impl QueueNode {
-    fn new(message: WebSocketMessage) -> Self {
-        QueueNode {
-            message: Some(message),
+    fn new(message: Option<WebSocketMessage>) -> *mut QueueNode {
+        Box::into_raw(Box::new(QueueNode {
+            message,
             next: AtomicPtr::new(ptr::null_mut()),
-        }
-    }
-
-    fn dummy() -> Self {
-        QueueNode {
-            message: None,
-            next: AtomicPtr::new(ptr::null_mut()),
-        }
+        }))
     }
 }
 
-// Lock-free MPSC queue (Multiple Producer Single Consumer)
 pub struct LockFreeQueue {
-    head: AtomicPtr<QueueNode>,
-    tail: AtomicPtr<QueueNode>,
-    count: AtomicUsize,
+    head: AtomicPtr<QueueNode>,       // producers swap the newest node in here
+    tail: UnsafeCell<*mut QueueNode>, // consumer only: current stub node
+    consuming: AtomicBool,            // enforces the single-consumer contract
+    count: AtomicUsize,               // approximate size for monitoring
 }
+
+// SAFETY: `tail` is only accessed inside `dequeue`, which is serialised by the
+// `consuming` guard; every other field is atomic.
+unsafe impl Send for LockFreeQueue {}
+unsafe impl Sync for LockFreeQueue {}
 
 impl LockFreeQueue {
     pub fn new() -> Arc<Self> {
-        let dummy = Box::into_raw(Box::new(QueueNode::dummy()));
-        
+        let stub = QueueNode::new(None);
         Arc::new(LockFreeQueue {
-            head: AtomicPtr::new(dummy),
-            tail: AtomicPtr::new(dummy),
+            head: AtomicPtr::new(stub),
+            tail: UnsafeCell::new(stub),
+            consuming: AtomicBool::new(false),
             count: AtomicUsize::new(0),
         })
     }
 
-    /// Enqueue a message (safe for multiple producers)
+    /// Enqueue a message (safe for any number of producer threads).
     pub fn enqueue(&self, message: WebSocketMessage) {
-        let node = Box::into_raw(Box::new(QueueNode::new(message)));
-
-        loop {
-            let tail = self.tail.load(Ordering::Acquire);
-            let next = unsafe { (*tail).next.load(Ordering::Acquire) };
-
-            // Check if tail is still the actual tail
-            if tail == self.tail.load(Ordering::Acquire) {
-                if next.is_null() {
-                    // Try to link new node at the end
-                    if unsafe {
-                        (*tail).next.compare_exchange(
-                            ptr::null_mut(),
-                            node,
-                            Ordering::Release,
-                            Ordering::Acquire,
-                        ).is_ok()
-                    } {
-                        // Successfully linked, try to swing tail to new node
-                        let _ = self.tail.compare_exchange(
-                            tail,
-                            node,
-                            Ordering::Release,
-                            Ordering::Acquire,
-                        );
-                        
-                        self.count.fetch_add(1, Ordering::Relaxed);
-                        return;
-                    }
-                } else {
-                    // Tail is lagging, help move it forward
-                    let _ = self.tail.compare_exchange(
-                        tail,
-                        next,
-                        Ordering::Release,
-                        Ordering::Acquire,
-                    );
-                }
-            }
-        }
+        let node = QueueNode::new(Some(message));
+        self.count.fetch_add(1, Ordering::Relaxed);
+        let prev = self.head.swap(node, Ordering::AcqRel);
+        // SAFETY: `prev` cannot be freed before this store: the consumer only
+        // frees a node after observing a non-null `next`.
+        unsafe { (*prev).next.store(node, Ordering::Release) };
     }
 
-    /// Dequeue a message (single consumer only)
+    /// Dequeue a message. Only ONE thread may call this at a time
+    /// (concurrent calls panic rather than corrupt the queue).
     pub fn dequeue(&self) -> Option<WebSocketMessage> {
-        loop {
-            let head = self.head.load(Ordering::Acquire);
-            let tail = self.tail.load(Ordering::Acquire);
-            let next = unsafe { (*head).next.load(Ordering::Acquire) };
-
-            if head == self.head.load(Ordering::Acquire) {
-                if head == tail {
-                    if next.is_null() {
-                        return None; // Queue is empty
-                    }
-                    // Tail is lagging, help move it forward
-                    let _ = self.tail.compare_exchange(
-                        tail,
-                        next,
-                        Ordering::Release,
-                        Ordering::Acquire,
-                    );
-                } else {
-                    // Read value before CAS
-                    let message = unsafe { (*next).message.clone() };
-                    
-                    // Try to swing head to next node
-                    if self.head.compare_exchange(
-                        head,
-                        next,
-                        Ordering::Release,
-                        Ordering::Acquire,
-                    ).is_ok() {
-                        self.count.fetch_sub(1, Ordering::Relaxed);
-                        
-                        // Free old head
-                        unsafe {
-                            drop(Box::from_raw(head));
-                        }
-                        
-                        return message;
-                    }
-                }
+        let _guard = SingleThreadGuard::enter(&self.consuming, "LockFreeQueue::dequeue");
+        // SAFETY: exclusive access to `tail` is guaranteed by the guard above.
+        unsafe {
+            let tail = *self.tail.get();
+            let next = (*tail).next.load(Ordering::Acquire);
+            if next.is_null() {
+                return None; // empty (or a producer is mid-publish)
             }
+            let message = (*next).message.take();
+            *self.tail.get() = next; // `next` becomes the new stub
+            drop(Box::from_raw(tail)); // free the old stub
+            self.count.fetch_sub(1, Ordering::Relaxed);
+            message
         }
     }
 
@@ -149,45 +122,51 @@ impl LockFreeQueue {
 impl Drop for LockFreeQueue {
     fn drop(&mut self) {
         while self.dequeue().is_some() {}
-        
-        // Free dummy node
-        let head = self.head.load(Ordering::Acquire);
-        if !head.is_null() {
-            unsafe {
-                drop(Box::from_raw(head));
-            }
+        // Free the remaining stub node
+        let stub = *self.tail.get_mut();
+        if !stub.is_null() {
+            // SAFETY: we have `&mut self`, so nothing else can reach the node.
+            unsafe { drop(Box::from_raw(stub)) };
         }
     }
 }
 
-unsafe impl Send for LockFreeQueue {}
-unsafe impl Sync for LockFreeQueue {}
-
 // ============ LOCK-FREE RING BUFFER (SPSC) ============
+// One producer thread and one consumer thread. One slot stays free to tell
+// "full" from "empty", so the usable capacity is `capacity - 1`.
 
 pub struct LockFreeRingBuffer {
-    buffer: Vec<Option<WebSocketMessage>>,
+    buffer: Vec<UnsafeCell<Option<WebSocketMessage>>>,
     capacity: usize,
     write_pos: AtomicUsize,
     read_pos: AtomicUsize,
+    producing: AtomicBool,
+    consuming: AtomicBool,
 }
+
+// SAFETY: a slot is written only by the producer before it publishes
+// `write_pos` (Release) and read only by the consumer after observing it
+// (Acquire); the guards enforce one thread per side.
+unsafe impl Send for LockFreeRingBuffer {}
+unsafe impl Sync for LockFreeRingBuffer {}
 
 impl LockFreeRingBuffer {
     pub fn new(capacity: usize) -> Arc<Self> {
-        let mut buffer = Vec::with_capacity(capacity);
-        for _ in 0..capacity {
-            buffer.push(None);
-        }
+        let capacity = capacity.max(2); // need at least one usable slot
+        let buffer = (0..capacity).map(|_| UnsafeCell::new(None)).collect();
 
         Arc::new(LockFreeRingBuffer {
             buffer,
             capacity,
             write_pos: AtomicUsize::new(0),
             read_pos: AtomicUsize::new(0),
+            producing: AtomicBool::new(false),
+            consuming: AtomicBool::new(false),
         })
     }
 
     pub fn push(&self, message: WebSocketMessage) -> Result<(), WebSocketMessage> {
+        let _guard = SingleThreadGuard::enter(&self.producing, "LockFreeRingBuffer::push");
         let w = self.write_pos.load(Ordering::Relaxed);
         let r = self.read_pos.load(Ordering::Acquire);
         let next_w = (w + 1) % self.capacity;
@@ -196,18 +175,15 @@ impl LockFreeRingBuffer {
             return Err(message); // Buffer full
         }
 
-        // Safety: We have exclusive access to this slot
-        unsafe {
-            let slot = &self.buffer[w] as *const Option<WebSocketMessage> 
-                as *mut Option<WebSocketMessage>;
-            *slot = Some(message);
-        }
+        // SAFETY: slot `w` is owned by the producer until `write_pos` is published.
+        unsafe { *self.buffer[w].get() = Some(message) };
 
         self.write_pos.store(next_w, Ordering::Release);
         Ok(())
     }
 
     pub fn pop(&self) -> Option<WebSocketMessage> {
+        let _guard = SingleThreadGuard::enter(&self.consuming, "LockFreeRingBuffer::pop");
         let r = self.read_pos.load(Ordering::Relaxed);
         let w = self.write_pos.load(Ordering::Acquire);
 
@@ -215,33 +191,29 @@ impl LockFreeRingBuffer {
             return None; // Buffer empty
         }
 
-        // Safety: We have exclusive access to this slot
-        let message = unsafe {
-            let slot = &self.buffer[r] as *const Option<WebSocketMessage> 
-                as *mut Option<WebSocketMessage>;
-            (*slot).take()
-        };
+        // SAFETY: slot `r` was published by the producer and is owned by the
+        // consumer until `read_pos` advances.
+        let message = unsafe { (*self.buffer[r].get()).take() };
 
-        let next_r = (r + 1) % self.capacity;
-        self.read_pos.store(next_r, Ordering::Release);
-
+        self.read_pos.store((r + 1) % self.capacity, Ordering::Release);
         message
     }
 
     pub fn len(&self) -> usize {
-        let w = self.write_pos.load(Ordering::Relaxed);
-        let r = self.read_pos.load(Ordering::Relaxed);
-        
+        let w = self.write_pos.load(Ordering::Acquire);
+        let r = self.read_pos.load(Ordering::Acquire);
+
         if w >= r {
             w - r
         } else {
             self.capacity - r + w
         }
     }
-}
 
-unsafe impl Send for LockFreeRingBuffer {}
-unsafe impl Sync for LockFreeRingBuffer {}
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
 
 // ============ USAGE EXAMPLE ============
 
@@ -392,4 +364,36 @@ impl WebSocketMessageBroker {
             .get(connection_id)
             .and_then(|buf| buf.pop())
     }
+}
+
+
+fn main() {
+    // Demo: 4 producers feed the MPSC queue, this thread consumes.
+    let queue = LockFreeQueue::new();
+    let producers: Vec<_> = (0..4usize)
+        .map(|id| {
+            let q = Arc::clone(&queue);
+            thread::spawn(move || {
+                for i in 0..1000usize {
+                    q.enqueue(WebSocketMessage {
+                        data: format!("Message {} from thread {}", i, id).into_bytes(),
+                        connection_id: id * 1000 + i,
+                    });
+                }
+            })
+        })
+        .collect();
+
+    let mut processed = 0;
+    while processed < 4000 {
+        if queue.dequeue().is_some() {
+            processed += 1;
+        } else {
+            thread::yield_now();
+        }
+    }
+    for p in producers {
+        p.join().unwrap();
+    }
+    println!("Total processed: {}", processed);
 }

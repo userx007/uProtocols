@@ -237,6 +237,7 @@ int main(void) {
 #include <iostream>
 #include <cstring>
 #include <chrono>
+#include <vector>
 
 struct GameClient {
     struct lws *wsi;
@@ -378,10 +379,11 @@ int main() {
     
     memset(&info, 0, sizeof(info));
     info.port = CONTEXT_PORT_NO_LISTEN;
-    info.protocols = (struct lws_protocols[]){
-        {"game-protocol", client_callback, 0, 1024},
-        {NULL, NULL, 0, 0}
+    static const struct lws_protocols protocols[] = {
+        {"game-protocol", client_callback, 0, 1024, 0, NULL, 0},
+        LWS_PROTOCOL_LIST_TERM
     };
+    info.protocols = protocols;
     
     struct lws_context *context = lws_create_context(&info);
     
@@ -677,8 +679,9 @@ impl GameClient {
             self.predicted_x = self.x;
             self.predicted_y = self.y;
             
-            for input in &self.pending_inputs {
-                self.apply_input_locally(input.move_x, input.move_y);
+            for i in 0..self.pending_inputs.len() {
+                let (dx, dy) = (self.pending_inputs[i].move_x, self.pending_inputs[i].move_y);
+                self.apply_input_locally(dx, dy);
             }
         } else {
             println!(

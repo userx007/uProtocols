@@ -152,7 +152,7 @@ public:
 // Usage example
 int main() {
     // Simulated socket (in real code, use actual socket)
-    int sockfd = 1;
+    [[maybe_unused]] int sockfd = 1;
     
     // Create a zero-copy frame
     ZeroCopyWebSocketFrame frame;

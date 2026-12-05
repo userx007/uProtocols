@@ -823,7 +823,7 @@ WebSocket has become an essential technology for modern web applications requiri
 
 ---
 
-# WebSocket Architecture Diagram
+## WebSocket Architecture Diagram
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐

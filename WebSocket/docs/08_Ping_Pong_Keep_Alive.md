@@ -107,11 +107,8 @@ static int callback_websocket(struct lws *wsi, enum lws_callback_reasons reason,
             session->waiting_for_pong = 0;
             break;
             
-        case LWS_CALLBACK_RECEIVE_PING:
-            // libwebsockets automatically responds with pong, but we can log it
-            lwsl_user("Received ping frame - auto-responding with pong\n");
-            break;
-            
+        // Note: libwebsockets answers incoming PING frames with a PONG
+        // automatically; there is no per-ping callback to hook in 4.x.
         case LWS_CALLBACK_RECEIVE:
             // Handle normal data frames
             lwsl_user("Received data: %.*s\n", (int)len, (char *)in);

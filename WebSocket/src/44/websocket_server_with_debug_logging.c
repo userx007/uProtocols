@@ -7,6 +7,7 @@
 #include <arpa/inet.h>
 #include <openssl/sha.h>
 #include <openssl/bio.h>
+#include <openssl/buffer.h>
 #include <openssl/evp.h>
 #include <time.h>
 #include <errno.h>

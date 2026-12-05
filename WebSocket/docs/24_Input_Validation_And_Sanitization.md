@@ -89,22 +89,23 @@ public:
         return true;
     }
     
-    // Sanitize username - alphanumeric and underscores only
+    // Validate username - ASCII letters, digits and underscores only.
+    // Invalid names are rejected (empty string) rather than "cleaned up":
+    // silently stripping characters would let "ad@min" become "admin".
     static std::string sanitizeUsername(const std::string& username) {
-        if (username.length() > MAX_USERNAME_LENGTH) {
+        if (username.empty() || username.length() > MAX_USERNAME_LENGTH) {
             return "";
         }
         
-        std::string sanitized;
-        sanitized.reserve(username.length());
-        
         for (char c : username) {
-            if (std::isalnum(static_cast<unsigned char>(c)) || c == '_') {
-                sanitized += c;
+            const unsigned char uc = static_cast<unsigned char>(c);
+            if (!((uc >= 'a' && uc <= 'z') || (uc >= 'A' && uc <= 'Z') ||
+                  (uc >= '0' && uc <= '9') || uc == '_')) {
+                return "";
             }
         }
         
-        return sanitized;
+        return username;
     }
     
     // Validate and sanitize channel name
@@ -335,22 +336,20 @@ impl InputValidator {
             .map_err(|_| ValidationError::InvalidUtf8)
     }
     
-    /// Sanitize username - alphanumeric and underscores only
+    /// Validate username - ASCII letters, digits and underscores only.
+    /// Invalid names are rejected rather than "cleaned up": silently stripping
+    /// characters would let "ad@min" turn into "admin" (impersonation), and
+    /// non-ASCII letters would allow look-alike (homoglyph) names.
     fn sanitize_username(username: &str) -> Result<String, ValidationError> {
         if username.is_empty() || username.len() > MAX_USERNAME_LENGTH {
             return Err(ValidationError::InvalidUsername);
         }
         
-        let sanitized: String = username
-            .chars()
-            .filter(|c| c.is_alphanumeric() || *c == '_')
-            .collect();
-        
-        if sanitized.is_empty() {
+        if !username.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
             return Err(ValidationError::InvalidUsername);
         }
         
-        Ok(sanitized)
+        Ok(username.to_string())
     }
     
     /// Validate and sanitize channel name
@@ -508,7 +507,7 @@ fn main() {
     
     // Test 1: Valid message
     println!("\n=== Test 1: Valid Message ===");
-    let valid_msg = r#"{"username":"alice","channel":"#general","content":"Hello everyone!","priority":5}"#;
+    let valid_msg = r##"{"username":"alice","channel":"#general","content":"Hello everyone!","priority":5}"##;
     match handler.process_message(valid_msg.as_bytes()) {
         Ok(msg) => println!("Success: {:?}", msg),
         Err(e) => println!("Error: {:?}", e),
@@ -516,7 +515,7 @@ fn main() {
     
     // Test 2: XSS attempt
     println!("\n=== Test 2: XSS Attempt ===");
-    let xss_msg = r#"{"username":"alice","channel":"#general","content":"<script>alert('xss')</script>","priority":5}"#;
+    let xss_msg = r##"{"username":"alice","channel":"#general","content":"<script>alert('xss')</script>","priority":5}"##;
     match handler.process_message(xss_msg.as_bytes()) {
         Ok(msg) => println!("Success (sanitized): {:?}", msg),
         Err(e) => println!("Error: {:?}", e),
@@ -524,7 +523,7 @@ fn main() {
     
     // Test 3: Invalid username
     println!("\n=== Test 3: Invalid Username ===");
-    let invalid_user = r#"{"username":"user@#$%","channel":"#general","content":"Hello","priority":5}"#;
+    let invalid_user = r##"{"username":"user@#$%","channel":"#general","content":"Hello","priority":5}"##;
     match handler.process_message(invalid_user.as_bytes()) {
         Ok(msg) => println!("Success: {:?}", msg),
         Err(e) => println!("Error: {:?}", e),
@@ -532,7 +531,7 @@ fn main() {
     
     // Test 4: Invalid channel
     println!("\n=== Test 4: Invalid Channel ===");
-    let invalid_channel = r#"{"username":"alice","channel":"general","content":"Hello","priority":5}"#;
+    let invalid_channel = r##"{"username":"alice","channel":"general","content":"Hello","priority":5}"##;
     match handler.process_message(invalid_channel.as_bytes()) {
         Ok(msg) => println!("Success: {:?}", msg),
         Err(e) => println!("Error: {:?}", e),
@@ -540,7 +539,7 @@ fn main() {
     
     // Test 5: Priority out of range
     println!("\n=== Test 5: Invalid Priority ===");
-    let invalid_priority = r#"{"username":"alice","channel":"#general","content":"Hello","priority":99}"#;
+    let invalid_priority = r##"{"username":"alice","channel":"#general","content":"Hello","priority":99}"##;
     match handler.process_message(invalid_priority.as_bytes()) {
         Ok(msg) => println!("Success: {:?}", msg),
         Err(e) => println!("Error: {:?}", e),

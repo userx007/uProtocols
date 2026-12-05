@@ -254,6 +254,8 @@ A more modern C++ approach using Boost.Beast for load testing:
 #include <chrono>
 #include <vector>
 #include <mutex>
+#include <future>
+#include <thread>
 
 namespace beast = boost::beast;
 namespace http = beast::http;
@@ -399,8 +401,7 @@ int main(int argc, char* argv[]) {
         std::vector<std::future<void>> futures;
         
         for (int i = 0; i < num_connections; ++i) {
-            futures.push_back(
-                net::post(pool, std::packaged_task<void()>([i, messages_per_connection, stats]() {
+            std::packaged_task<void()> task([i, messages_per_connection, stats]() {
                     try {
                         net::io_context ioc;
                         auto session = std::make_shared<WebSocketSession>(
@@ -412,8 +413,9 @@ int main(int argc, char* argv[]) {
                         std::cerr << "Connection " << i << " error: " 
                                  << e.what() << "\n";
                     }
-                }))
-            );
+                });
+            futures.push_back(task.get_future());
+            net::post(pool, std::move(task));
             
             // Throttle connection creation
             if (i % 10 == 0 && i > 0) {

@@ -219,7 +219,7 @@ impl WebSocketServer {
         &self,
         stream: TcpStream,
         addr: std::net::SocketAddr,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         println!("New connection from: {}", addr);
         
         let ws_stream = accept_async(stream).await?;
@@ -263,7 +263,7 @@ impl WebSocketServer {
         ws_stream: Arc<Mutex<tokio_tungstenite::WebSocketStream<TcpStream>>>,
         conn_id: ConnectionId,
         connections: Connections,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         loop {
             let msg = {
                 let mut stream = ws_stream.lock().await;
@@ -326,7 +326,7 @@ impl WebSocketServer {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let port = std::env::var("WS_PORT").unwrap_or_else(|_| "8080".to_string());
     let addr = format!("0.0.0.0:{}", port);
     

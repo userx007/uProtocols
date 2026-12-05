@@ -272,6 +272,7 @@ mod tests {
         pool.release(buf1);
         pool.release(buf2);
         
-        assert_eq!(pool.buffers.len(), 2);
+        // The pool starts with 5 buffers; both borrowed ones were returned
+        assert_eq!(pool.buffers.len(), 5);
     }
 }

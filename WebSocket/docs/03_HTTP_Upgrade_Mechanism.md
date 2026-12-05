@@ -49,6 +49,7 @@ Here's a C implementation demonstrating both client and server sides of the HTTP
 #include <unistd.h>
 #include <openssl/sha.h>
 #include <openssl/bio.h>
+#include <openssl/buffer.h>
 #include <openssl/evp.h>
 
 #define BUFFER_SIZE 4096

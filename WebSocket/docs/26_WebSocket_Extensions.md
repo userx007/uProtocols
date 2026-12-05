@@ -51,6 +51,7 @@ Here's a comprehensive C++ implementation showing extension negotiation and perm
 #include <map>
 #include <zlib.h>
 #include <sstream>
+#include <cstdint>
 #include <cstring>
 
 // Extension parameter structure

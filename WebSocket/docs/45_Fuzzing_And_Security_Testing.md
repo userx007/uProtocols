@@ -49,6 +49,8 @@ WebSocket implementations are particularly vulnerable because they:
 
 #define MAX_PAYLOAD_SIZE (1024 * 1024) // 1MB limit
 
+bool validate_utf8(const uint8_t *data, size_t len);  // defined below
+
 typedef enum {
     WS_OPCODE_CONTINUATION = 0x0,
     WS_OPCODE_TEXT = 0x1,
@@ -273,7 +275,7 @@ public:
         }
         
         // Payload
-        if (size < offset + payload_length) return false;
+        if (offset > size || size - offset < payload_length) return false;  // overflow-safe
         
         frame.payload.resize(payload_length);
         std::memcpy(frame.payload.data(), data + offset, payload_length);
@@ -400,7 +402,7 @@ pub fn parse_frame(data: &[u8]) -> Result<Frame, &'static str> {
     
     // Payload
     let payload_length = payload_length as usize;
-    if data.len() < offset + payload_length {
+    if data.len().saturating_sub(offset) < payload_length {  // overflow-safe
         return Err("Insufficient data for payload");
     }
     

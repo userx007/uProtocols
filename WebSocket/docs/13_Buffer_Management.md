@@ -632,8 +632,8 @@ public:
         const uint8_t* data = recv_buffer_.data();
         
         // Parse WebSocket frame header (simplified)
-        bool fin = (data[0] & 0x80) != 0;
-        uint8_t opcode = data[0] & 0x0F;
+        [[maybe_unused]] bool fin = (data[0] & 0x80) != 0;
+        [[maybe_unused]] uint8_t opcode = data[0] & 0x0F;
         bool masked = (data[1] & 0x80) != 0;
         uint64_t payload_len = data[1] & 0x7F;
 

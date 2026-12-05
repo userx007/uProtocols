@@ -173,7 +173,7 @@ int main(int argc, char **argv) {
     connect_info.host = connect_info.address;
     connect_info.origin = connect_info.address;
     connect_info.protocol = protocols[0].name;
-    connect_info.ssl_connection = LWSSSLFLAG_SELFSIGNED_OK;
+    connect_info.ssl_connection = LCCSCF_USE_SSL;  // verify the server certificate
     
     wsi = lws_client_connect_via_info(&connect_info);
     if (!wsi) {

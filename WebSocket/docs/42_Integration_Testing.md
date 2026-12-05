@@ -47,6 +47,7 @@ Using **libwebsockets** library with a simple test framework:
 #include <libwebsockets.h>
 #include <string.h>
 #include <assert.h>
+#include <string>
 #include <thread>
 #include <chrono>
 

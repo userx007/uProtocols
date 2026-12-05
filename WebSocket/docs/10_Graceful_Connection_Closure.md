@@ -72,38 +72,26 @@ void sigint_handler(int sig) {
     force_exit = 1;
 }
 
-// Initiate graceful close
+// Initiate graceful close.
+// libwebsockets sends the CLOSE frame itself when a callback returns a
+// non-zero value, so this helper records the status code and reason with
+// lws_close_reason() and returns -1. The callback must hand that value back:
+//     return websocket_close_graceful(wsi, WS_CLOSE_NORMAL, "bye");
 int websocket_close_graceful(struct lws *wsi, enum ws_close_status status, 
                              const char *reason) {
-    unsigned char buf[LWS_PRE + 125];
-    unsigned char *p = &buf[LWS_PRE];
     size_t reason_len = reason ? strlen(reason) : 0;
     
-    // Write status code (big-endian)
-    *p++ = (status >> 8) & 0xFF;
-    *p++ = status & 0xFF;
-    
-    // Add reason if provided
-    if (reason && reason_len > 0) {
-        // Limit reason to 123 bytes (125 - 2 for status code)
-        if (reason_len > 123) {
-            reason_len = 123;
-        }
-        memcpy(p, reason, reason_len);
-        p += reason_len;
+    // Limit reason to 123 bytes (125-byte control frame payload - 2 for the status code)
+    if (reason_len > 123) {
+        reason_len = 123;
     }
     
-    // Send close frame
-    int n = lws_write(wsi, &buf[LWS_PRE], p - &buf[LWS_PRE], LWS_WRITE_CLOSE);
+    lws_close_reason(wsi, (enum lws_close_status)status,
+                     (unsigned char *)reason, reason_len);
     
-    if (n < 0) {
-        lwsl_err("Failed to send close frame\n");
-        return -1;
-    }
-    
-    lwsl_notice("Close frame sent: status=%d, reason=%s\n", status, 
+    lwsl_notice("Close frame queued: status=%d, reason=%s\n", status,
                 reason ? reason : "(none)");
-    return 0;
+    return -1;
 }
 
 // WebSocket callback handler
@@ -125,18 +113,18 @@ static int callback_websocket(struct lws *wsi, enum lws_callback_reasons reason,
             
             // Example: close on specific message
             if (len == 5 && memcmp(in, "close", 5) == 0) {
-                websocket_close_graceful(wsi, WS_CLOSE_NORMAL, 
-                                        "Client requested close");
                 session->close_initiated = 1;
+                return websocket_close_graceful(wsi, WS_CLOSE_NORMAL, 
+                                                "Client requested close");
             }
             break;
             
         case LWS_CALLBACK_SERVER_WRITEABLE:
             // Check if we need to initiate closure
             if (force_exit && !session->close_initiated) {
-                websocket_close_graceful(wsi, WS_CLOSE_GOING_AWAY, 
-                                        "Server shutting down");
                 session->close_initiated = 1;
+                return websocket_close_graceful(wsi, WS_CLOSE_GOING_AWAY, 
+                                                "Server shutting down");
             }
             break;
             
@@ -440,6 +428,7 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 // Client example
+#[tokio::main]
 async fn run_client() -> Result<(), Box<dyn std::error::Error>> {
     let (ws_stream, _) = connect_async("ws://127.0.0.1:8080").await?;
     println!("Connected to server");

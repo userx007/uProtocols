@@ -242,7 +242,7 @@ async fn handle_connection_with_stats(
                     
                     Message::Close(frame) => {
                         if let Some(cf) = frame {
-                            info!(code = cf.code.into(), reason = %cf.reason, "Close received");
+                            info!(code = u16::from(cf.code), reason = %cf.reason, "Close received");
                         }
                         let _ = write.send(Message::Close(None)).await;
                         break;

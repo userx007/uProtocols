@@ -209,7 +209,9 @@ ssize_t ws_send_with_recovery(WebSocketConnection *conn, const char *data,
                 break;
             
             case EAGAIN:
+#if EAGAIN != EWOULDBLOCK
             case EWOULDBLOCK:
+#endif
                 // Temporary error, can retry
                 if (queue) queue_push(queue, data, len);
                 break;

@@ -46,7 +46,8 @@ void websocket_mask_scalar(uint8_t* data, size_t length,
 void websocket_mask_sse2(uint8_t* data, size_t length, 
                          const uint8_t masking_key[4]) {
     // Expand 4-byte key to 16 bytes
-    uint32_t key32 = *((uint32_t*)masking_key);
+    uint32_t key32;
+    memcpy(&key32, masking_key, sizeof(key32));
     __m128i mask = _mm_set_epi32(key32, key32, key32, key32);
     
     size_t i = 0;
@@ -73,7 +74,8 @@ void websocket_mask_sse2(uint8_t* data, size_t length,
 
 void websocket_mask_avx2(uint8_t* data, size_t length, 
                          const uint8_t masking_key[4]) {
-    uint32_t key32 = *((uint32_t*)masking_key);
+    uint32_t key32;
+    memcpy(&key32, masking_key, sizeof(key32));
     __m256i mask = _mm256_set_epi32(key32, key32, key32, key32,
                                     key32, key32, key32, key32);
     
@@ -141,7 +143,8 @@ private:
     }
     
     void unmask_sse2(uint8_t* data, size_t len, const uint8_t key[4]) {
-        uint32_t k = *((uint32_t*)key);
+        uint32_t k;
+        std::memcpy(&k, key, sizeof(k));
         __m128i mask = _mm_set1_epi32(k);
         
         size_t i = 0;
@@ -155,7 +158,8 @@ private:
     }
     
     void unmask_avx2(uint8_t* data, size_t len, const uint8_t key[4]) {
-        uint32_t k = *((uint32_t*)key);
+        uint32_t k;
+        std::memcpy(&k, key, sizeof(k));
         __m256i mask = _mm256_set1_epi32(k);
         
         size_t i = 0;

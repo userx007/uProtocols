@@ -244,7 +244,9 @@ ssize_t ws_send_with_recovery(WebSocketConnection *conn, const char *data,
                 break;
             
             case EAGAIN:
+#if EAGAIN != EWOULDBLOCK
             case EWOULDBLOCK:
+#endif
                 // Temporary error, can retry
                 if (queue) queue_push(queue, data, len);
                 break;
@@ -598,7 +600,7 @@ public:
     bool send(const std::string& data) {
         if (state_ != State::CONNECTED) {
             message_buffer_.push(data);
-            std::cout << "Message buffered (state: " << static_cast<int>(state_) << ")\n";
+            std::cout << "Message buffered (state: " << static_cast<int>(state_.load()) << ")\n";
             return false;
         }
 

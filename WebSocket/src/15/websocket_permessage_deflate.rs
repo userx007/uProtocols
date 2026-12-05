@@ -1,11 +1,18 @@
-use flate2::Compression;
-use flate2::write::{DeflateEncoder, DeflateDecoder};
-use std::io::Write;
+use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress};
+use std::io::{Error, ErrorKind};
 
 // WebSocket frame constants
 const FIN: u8 = 0x80;
 const RSV1: u8 = 0x40; // Compression bit
 const OPCODE_TEXT: u8 = 0x01;
+
+/// RFC 7692 section 7.2.1: every message ends with this empty stored block
+/// (produced by a sync flush); it is stripped before sending and re-added
+/// before inflating.
+const DEFLATE_TAIL: [u8; 4] = [0x00, 0x00, 0xFF, 0xFF];
+
+/// Upper bound for a decompressed message (protects against decompression bombs)
+const MAX_DECOMPRESSED_SIZE: usize = 16 * 1024 * 1024;
 
 /// Represents the permessage-deflate extension configuration
 #[derive(Debug, Clone)]
@@ -27,48 +34,97 @@ impl Default for DeflateConfig {
     }
 }
 
-/// WebSocket compression handler
+/// WebSocket compression handler (server side of a connection).
+///
+/// One instance per connection: `compress` handles server->client messages
+/// (governed by `server_no_context_takeover`) and `decompress` handles
+/// client->server messages (governed by `client_no_context_takeover`).
+/// Unless context takeover is disabled, the LZ77 window is kept between
+/// messages, exactly as RFC 7692 requires.
+///
+/// Note: the default flate2 backend always uses a 32 KiB window, so the
+/// `*_max_window_bits` settings only take part in the negotiation here.
 pub struct PermessageDeflate {
     config: DeflateConfig,
+    compressor: Compress,
+    decompressor: Decompress,
 }
 
 impl PermessageDeflate {
     pub fn new(config: DeflateConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            // `false` = raw DEFLATE (no zlib header), as the RFC requires
+            compressor: Compress::new(Compression::default(), false),
+            decompressor: Decompress::new(false),
+        }
     }
 
     /// Compress a message payload
-    pub fn compress(&self, data: &[u8]) -> Result<Vec<u8>, std::io::Error> {
-        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
-        encoder.write_all(data)?;
-        
-        let mut compressed = encoder.finish()?;
-        
-        // Remove trailing 0x00 0x00 0xFF 0xFF from DEFLATE stream
-        // This is required by the permessage-deflate specification
-        if compressed.len() >= 4 {
-            let tail = &compressed[compressed.len() - 4..];
-            if tail == [0x00, 0x00, 0xFF, 0xFF] {
-                compressed.truncate(compressed.len() - 4);
-            }
+    pub fn compress(&mut self, data: &[u8]) -> Result<Vec<u8>, Error> {
+        if self.config.server_no_context_takeover {
+            self.compressor.reset();
         }
-        
-        Ok(compressed)
+
+        let mut out = Vec::with_capacity(data.len() / 2 + 64);
+        let mut input = data;
+
+        loop {
+            let before = self.compressor.total_in();
+            self.compressor
+                .compress_vec(input, &mut out, FlushCompress::Sync)
+                .map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+            input = &input[(self.compressor.total_in() - before) as usize..];
+
+            // Done when all input was consumed and the sync flush fit in `out`
+            if input.is_empty() && out.len() < out.capacity() {
+                break;
+            }
+            out.reserve(out.capacity().max(256));
+        }
+
+        // Sync flush always ends with 00 00 FF FF - remove it (RFC 7692 7.2.1)
+        if out.ends_with(&DEFLATE_TAIL) {
+            out.truncate(out.len() - DEFLATE_TAIL.len());
+        }
+        Ok(out)
     }
 
     /// Decompress a message payload
-    pub fn decompress(&self, data: &[u8]) -> Result<Vec<u8>, std::io::Error> {
-        // Add back the trailing bytes for decompression
-        let mut data_with_tail = data.to_vec();
-        data_with_tail.extend_from_slice(&[0x00, 0x00, 0xFF, 0xFF]);
-        
-        let mut decoder = DeflateDecoder::new(Vec::new());
-        decoder.write_all(&data_with_tail)?;
-        decoder.finish()
+    pub fn decompress(&mut self, data: &[u8]) -> Result<Vec<u8>, Error> {
+        if self.config.client_no_context_takeover {
+            self.decompressor.reset(false);
+        }
+
+        // Add back the trailing bytes removed by the sender
+        let mut input = Vec::with_capacity(data.len() + DEFLATE_TAIL.len());
+        input.extend_from_slice(data);
+        input.extend_from_slice(&DEFLATE_TAIL);
+
+        let mut out = Vec::with_capacity(data.len() * 4 + 64);
+        let mut pos = 0;
+
+        loop {
+            let before = self.decompressor.total_in();
+            self.decompressor
+                .decompress_vec(&input[pos..], &mut out, FlushDecompress::Sync)
+                .map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+            pos += (self.decompressor.total_in() - before) as usize;
+
+            if out.len() > MAX_DECOMPRESSED_SIZE {
+                return Err(Error::new(ErrorKind::InvalidData, "decompressed message too large"));
+            }
+            // Done when all input was consumed and the output did not fill up
+            if pos >= input.len() && out.len() < out.capacity() {
+                break;
+            }
+            out.reserve(out.capacity().max(1024));
+        }
+        Ok(out)
     }
 
     /// Create a WebSocket frame with compressed payload
-    pub fn create_compressed_frame(&self, message: &str) -> Result<Vec<u8>, std::io::Error> {
+    pub fn create_compressed_frame(&mut self, message: &str) -> Result<Vec<u8>, std::io::Error> {
         let payload = message.as_bytes();
         let compressed = self.compress(payload)?;
         
@@ -99,7 +155,7 @@ impl PermessageDeflate {
     }
 
     /// Parse a compressed WebSocket frame
-    pub fn parse_compressed_frame(&self, frame: &[u8]) -> Result<String, Box<dyn std::error::Error>> {
+    pub fn parse_compressed_frame(&mut self, frame: &[u8]) -> Result<String, Box<dyn std::error::Error>> {
         if frame.is_empty() {
             return Err("Empty frame".into());
         }
@@ -161,7 +217,7 @@ impl PermessageDeflate {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = DeflateConfig::default();
-    let compressor = PermessageDeflate::new(config);
+    let mut compressor = PermessageDeflate::new(config);
     
     // Test message
     let message = "Hello, WebSocket! This is a test message that will be \
@@ -212,7 +268,7 @@ mod tests {
     #[test]
     fn test_compression_decompression() {
         let config = DeflateConfig::default();
-        let compressor = PermessageDeflate::new(config);
+        let mut compressor = PermessageDeflate::new(config);
         
         let original = "Test message with some repeated content: test test test";
         let compressed = compressor.compress(original.as_bytes()).unwrap();
@@ -225,7 +281,7 @@ mod tests {
     #[test]
     fn test_frame_creation_parsing() {
         let config = DeflateConfig::default();
-        let compressor = PermessageDeflate::new(config);
+        let mut compressor = PermessageDeflate::new(config);
         
         let message = "Hello, WebSocket compression!";
         let frame = compressor.create_compressed_frame(message).unwrap();
@@ -233,5 +289,57 @@ mod tests {
         
         assert_eq!(message, parsed);
         assert!(frame[0] & RSV1 != 0); // Check RSV1 bit is set
+    }
+
+    #[test]
+    fn test_context_takeover_across_messages() {
+        let mut sender = PermessageDeflate::new(DeflateConfig::default());
+        let mut receiver = PermessageDeflate::new(DeflateConfig::default());
+
+        let msg = "{\"type\":\"update\",\"payload\":\"hello hello hello hello\"}";
+        let first = sender.compress(msg.as_bytes()).unwrap();
+        let second = sender.compress(msg.as_bytes()).unwrap();
+
+        // The 2nd copy back-references the 1st through the shared window
+        assert!(second.len() < first.len());
+        assert_eq!(receiver.decompress(&first).unwrap(), msg.as_bytes());
+        assert_eq!(receiver.decompress(&second).unwrap(), msg.as_bytes());
+    }
+
+    #[test]
+    fn test_no_context_takeover() {
+        let config = DeflateConfig {
+            server_no_context_takeover: true,
+            client_no_context_takeover: true,
+            ..DeflateConfig::default()
+        };
+        let mut sender = PermessageDeflate::new(config.clone());
+        let mut receiver = PermessageDeflate::new(config);
+
+        let msg = b"independent message independent message";
+        let a = sender.compress(msg).unwrap();
+        let b = sender.compress(msg).unwrap();
+        assert_eq!(a, b); // every message is self-contained
+        assert_eq!(receiver.decompress(&b).unwrap(), msg);
+    }
+
+    #[test]
+    fn test_large_and_empty_messages() {
+        let mut pmd = PermessageDeflate::new(DeflateConfig::default());
+        let big: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        let packed = pmd.compress(&big).unwrap();
+        assert_eq!(pmd.decompress(&packed).unwrap(), big);
+
+        let empty = pmd.compress(b"").unwrap();
+        assert_eq!(pmd.decompress(&empty).unwrap(), b"");
+    }
+
+    #[test]
+    fn test_decompression_bomb_is_rejected() {
+        let mut pmd = PermessageDeflate::new(DeflateConfig::default());
+        let bomb = vec![0u8; MAX_DECOMPRESSED_SIZE + 1024];
+        let packed = pmd.compress(&bomb).unwrap();
+        assert!(packed.len() < 100 * 1024); // tiny on the wire...
+        assert!(pmd.decompress(&packed).is_err()); // ...but refused when inflating
     }
 }

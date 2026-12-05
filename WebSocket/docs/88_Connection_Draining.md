@@ -454,7 +454,7 @@ impl ServerState {
 }
 
 async fn send_drain_notification(
-    sink: &mut futures_util::stream::SplitSink
+    sink: &mut futures_util::stream::SplitSink<
         tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
         Message
     >,
@@ -493,7 +493,9 @@ async fn handle_connection(
     let ws_stream = accept_async(stream).await?;
     println!("WebSocket connection established");
 
-    let (mut write, mut read) = ws_stream.split();
+    let (write, mut read) = ws_stream.split();
+    let write = Arc::new(tokio::sync::Mutex::new(write));
+    let write_clone = write.clone();
     let conn_info = Arc::new(RwLock::new(ConnectionInfo {
         state: ConnectionState::Active,
         drain_start: None,
@@ -516,7 +518,7 @@ async fn handle_connection(
                     drop(info);
 
                     // Send drain notification
-                    if send_drain_notification(&mut write, &state_clone.redirect_url)
+                    if send_drain_notification(&mut *write_clone.lock().await, &state_clone.redirect_url)
                         .await
                         .is_err()
                     {
@@ -530,7 +532,9 @@ async fn handle_connection(
                     && info.pending_operations.load(Ordering::SeqCst) == 0
                 {
                     drop(info);
-                    let _ = write
+                    let _ = write_clone
+                        .lock()
+                        .await
                         .send(Message::Close(Some(
                             tokio_tungstenite::tungstenite::protocol::CloseFrame {
                                 code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Normal,
@@ -570,7 +574,7 @@ async fn handle_connection(
                 break;
             }
             Ok(Message::Ping(data)) => {
-                let _ = write.send(Message::Pong(data)).await;
+                let _ = write.lock().await.send(Message::Pong(data)).await;
             }
             Err(e) => {
                 eprintln!("WebSocket error: {}", e);

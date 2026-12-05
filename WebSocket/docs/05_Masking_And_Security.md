@@ -590,7 +590,7 @@ impl Frame {
             ]);
             offset += 4;
             
-            if data.len() < offset + payload_len {
+            if data.len().saturating_sub(offset) < payload_len {  // overflow-safe
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "Incomplete payload"));
             }
             
@@ -598,7 +598,7 @@ impl Frame {
             Self::apply_mask(&mut payload, masking_key);
             payload
         } else {
-            if data.len() < offset + payload_len {
+            if data.len().saturating_sub(offset) < payload_len {  // overflow-safe
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "Incomplete payload"));
             }
             data[offset..offset + payload_len].to_vec()

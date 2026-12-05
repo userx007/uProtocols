@@ -277,7 +277,7 @@ async fn connect_async_with_config(
     config: Option<tokio_tungstenite::tungstenite::protocol::WebSocketConfig>,
     disable_nagle: bool,
     connector: Option<tokio_tungstenite::Connector>,
-) -> Result
+) -> Result<
     (
         tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
         tokio_tungstenite::tungstenite::handshake::client::Response

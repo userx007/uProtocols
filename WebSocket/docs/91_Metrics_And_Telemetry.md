@@ -36,6 +36,8 @@ Metrics and telemetry for WebSocket connections involve collecting, tracking, an
 Here's a comprehensive metrics collection system using modern C++:
 
 ```cpp
+#include <algorithm>
+#include <cstdint>
 #include <chrono>
 #include <atomic>
 #include <mutex>
@@ -55,7 +57,7 @@ private:
     std::atomic<uint64_t> sum_{0};
     std::atomic<uint64_t> min_{UINT64_MAX};
     std::atomic<uint64_t> max_{0};
-    std::mutex histogram_mutex_;
+    mutable std::mutex histogram_mutex_;
     std::vector<uint64_t> samples_;  // For percentile calculation
     
 public:
@@ -87,7 +89,7 @@ public:
     uint64_t maximum() const { return max_.load(std::memory_order_relaxed); }
     uint64_t total() const { return count_.load(std::memory_order_relaxed); }
     
-    double percentile(double p) {
+    double percentile(double p) const {
         std::lock_guard<std::mutex> lock(histogram_mutex_);
         if (samples_.empty()) return 0.0;
         

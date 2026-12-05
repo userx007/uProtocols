@@ -305,6 +305,7 @@ impl PooledConnection {
     }
 }
 
+#[derive(Clone)]
 pub struct WebSocketConnectionPool {
     connections: Arc<Mutex<Vec<PooledConnection>>>,
     semaphore: Arc<Semaphore>,
@@ -374,7 +375,7 @@ impl WebSocketConnectionPool {
         let mut connections = self.connections.lock().await;
         
         // Try to find available healthy connection
-        for conn in connections.iter_mut() {
+        for (index, conn) in connections.iter_mut().enumerate() {
             if conn.state == ConnectionState::Available {
                 // Health check if needed
                 let elapsed = conn.last_health_check.elapsed();
@@ -387,10 +388,6 @@ impl WebSocketConnectionPool {
                 
                 conn.state = ConnectionState::InUse;
                 conn.last_used = Instant::now();
-                
-                let index = connections.iter().position(|c| 
-                    std::ptr::eq(c, conn as *const _)
-                ).unwrap();
                 
                 return Ok(PooledConnectionGuard {
                     pool: self.connections.clone(),

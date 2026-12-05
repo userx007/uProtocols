@@ -141,6 +141,7 @@ int main(void) {
 
 ```cpp
 #include <boost/beast/core.hpp>
+#include <boost/beast/http.hpp>
 #include <boost/beast/websocket.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <iostream>
@@ -149,6 +150,7 @@ int main(void) {
 #include <memory>
 
 namespace beast = boost::beast;
+namespace http = beast::http;
 namespace websocket = beast::websocket;
 namespace net = boost::asio;
 using tcp = net::ip::tcp;
@@ -157,6 +159,7 @@ class WebSocketSession : public std::enable_shared_from_this<WebSocketSession> {
 private:
     websocket::stream<tcp::socket> ws_;
     beast::flat_buffer buffer_;
+    http::request<http::string_body> req_;
     
     // Whitelist of allowed origins
     static const std::unordered_set<std::string> allowed_origins_;
@@ -173,37 +176,60 @@ public:
         : ws_(std::move(socket)) {}
     
     void run() {
-        // Perform WebSocket handshake with origin validation
+        // Read the HTTP upgrade request first so the Origin header can be
+        // checked BEFORE the WebSocket handshake is completed
+        http::async_read(
+            ws_.next_layer(), buffer_, req_,
+            beast::bind_front_handler(
+                &WebSocketSession::on_http_request,
+                shared_from_this()));
+    }
+    
+private:
+    void on_http_request(beast::error_code ec, std::size_t) {
+        if (ec) {
+            std::cerr << "Read error: " << ec.message() << std::endl;
+            return;
+        }
+        
+        if (!websocket::is_upgrade(req_)) {
+            return;  // not a WebSocket upgrade request
+        }
+        
+        // Validate the Origin header against the whitelist
+        const std::string origin(req_[http::field::origin]);
+        if (!validate_origin(origin)) {
+            std::cerr << "Rejected origin: " << origin << std::endl;
+            auto res = std::make_shared<http::response<http::string_body>>(
+                http::status::forbidden, req_.version());
+            res->set(http::field::content_type, "text/plain");
+            res->body() = "Origin not allowed";
+            res->prepare_payload();
+            res->keep_alive(false);
+            http::async_write(
+                ws_.next_layer(), *res,
+                [self = shared_from_this(), res](beast::error_code, std::size_t) {
+                    beast::error_code ignored;
+                    self->ws_.next_layer().shutdown(tcp::socket::shutdown_send, ignored);
+                });
+            return;
+        }
+        
+        // Origin is allowed: complete the handshake using the request we read
         ws_.async_accept(
+            req_,
             beast::bind_front_handler(
                 &WebSocketSession::on_accept,
                 shared_from_this()));
     }
     
-private:
     void on_accept(beast::error_code ec) {
         if (ec) {
             std::cerr << "Accept error: " << ec.message() << std::endl;
             return;
         }
         
-        // Extract and validate Origin header
-        auto origin_field = ws_.get_option(
-            websocket::stream_base::decorator([this](websocket::response_type& res) {
-                // This is for outgoing responses, we need to check incoming
-            }));
-        
-        // Access the handshake request
-        std::string origin;
-        if (ws_.got_text()) {
-            // In practice, extract from handshake request headers
-            // This is a simplified example
-            // Real implementation would check during handshake
-        }
-        
-        // For demonstration - in real code, validate during handshake
-        // by setting a custom handshake decorator
-        
+        buffer_.consume(buffer_.size());
         do_read();
     }
     

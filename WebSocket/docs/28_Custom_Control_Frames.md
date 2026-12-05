@@ -120,6 +120,13 @@ int parse_control_frame(const uint8_t* data, size_t len,
     return 0;
 }
 
+// Read a big-endian 32-bit value without an (undefined) unaligned load
+static uint32_t read_be32(const uint8_t *p) {
+    uint32_t v;
+    memcpy(&v, p, sizeof(v));
+    return ntohl(v);
+}
+
 // Handle different control frame types
 void handle_control_frame(CustomControlFrame* frame) {
     uint16_t data_len = ntohs(frame->length);
@@ -127,7 +134,7 @@ void handle_control_frame(CustomControlFrame* frame) {
     switch (frame->type) {
         case CTRL_HEARTBEAT:
             printf("Heartbeat received - sequence: %u\n", 
-                   data_len >= 4 ? ntohl(*(uint32_t*)frame->data) : 0);
+                   data_len >= 4 ? read_be32(frame->data) : 0);
             break;
             
         case CTRL_PRIORITY:
@@ -137,7 +144,7 @@ void handle_control_frame(CustomControlFrame* frame) {
             
         case CTRL_FLOW_CTRL:
             printf("Flow control: window_size=%u\n",
-                   data_len >= 4 ? ntohl(*(uint32_t*)frame->data) : 0);
+                   data_len >= 4 ? read_be32(frame->data) : 0);
             break;
             
         case CTRL_METADATA:
@@ -221,7 +228,7 @@ struct MetadataPayload {
     std::string value;
 };
 
-using ControlPayload = std::variant
+using ControlPayload = std::variant<
     HeartbeatPayload,
     PriorityPayload,
     FlowControlPayload,

@@ -477,7 +477,7 @@ impl CRDTDocument {
     // Find correct position for character based on causal ordering
     fn find_insert_position(&self, id: &CharId) -> usize {
         for (i, ch) in self.chars.iter().enumerate() {
-            if self.compare_ids(&ch.id, id) > 0 {
+            if self.compare_ids(&ch.id, id) == std::cmp::Ordering::Greater {
                 return i;
             }
         }

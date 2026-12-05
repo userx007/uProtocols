@@ -34,9 +34,9 @@ CBOR supports:
 
 ---
 
-# C/C++ Implementation
+## C/C++ Implementation
 
-## Using libcbor
+### Using libcbor
 
 ```c
 #include <cbor.h>
@@ -125,7 +125,7 @@ void decode_cbor_message(unsigned char *data, size_t length) {
 }
 ```
 
-## WebSocket Integration (C++)
+### WebSocket Integration (C++)
 
 ```cpp
 #include <libwebsockets.h>
@@ -198,9 +198,9 @@ public:
 
 ---
 
-# Rust Implementation
+## Rust Implementation
 
-## Using serde_cbor
+### Using serde_cbor
 
 ```rust
 use serde::{Serialize, Deserialize};
@@ -305,7 +305,7 @@ async fn websocket_cbor_client() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-## Using ciborium (Alternative Rust Library)
+### Using ciborium (Alternative Rust Library)
 
 ```rust
 use ciborium::{de::from_reader, ser::into_writer};
@@ -332,7 +332,7 @@ fn ciborium_example() {
 }
 ```
 
-## Performance Comparison Helper
+### Performance Comparison Helper
 
 ```rust
 use std::time::Instant;
@@ -374,9 +374,9 @@ fn compare_formats() {
 
 ---
 
-# Summary
+## Summary
 
-## Key Takeaways
+### Key Takeaways
 
 **CBOR (Concise Binary Object Representation)** is a binary serialization format that significantly improves WebSocket efficiency through reduced payload sizes (30-70% smaller than JSON) and faster parsing speeds. It's particularly valuable for bandwidth-constrained scenarios like IoT devices, mobile applications, and real-time gaming.
 

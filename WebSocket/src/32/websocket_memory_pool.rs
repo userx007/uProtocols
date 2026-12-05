@@ -245,11 +245,19 @@ impl Arena {
     }
     
     pub fn allocate(&mut self, size: usize) -> &mut [u8] {
-        if self.current_offset + size > self.block_size {
-            // Need new block
-            self.blocks.push(vec![0u8; self.block_size]);
-            self.current_block += 1;
-            self.current_offset = 0;
+        if self.current_offset + size > self.blocks[self.current_block].len() {
+            // Current block is full: move on to the next one (blocks kept
+            // across reset() are reused instead of allocating again).
+            if self.current_offset != 0 {
+                self.current_block += 1;
+                self.current_offset = 0;
+            }
+            if self.current_block == self.blocks.len() {
+                // Oversized requests get a block of their own
+                self.blocks.push(vec![0u8; self.block_size.max(size)]);
+            } else if self.blocks[self.current_block].len() < size {
+                self.blocks[self.current_block] = vec![0u8; size];
+            }
         }
         
         let start = self.current_offset;
@@ -263,7 +271,7 @@ impl Arena {
     }
     
     pub fn total_allocated(&self) -> usize {
-        self.blocks.len() * self.block_size
+        self.blocks.iter().map(|b| b.len()).sum()
     }
 }
 
@@ -281,8 +289,12 @@ impl WSConnection {
         }
     }
     
-    pub fn allocate_temp(&self, size: usize) -> &mut [u8] {
-        self.arena.borrow_mut().allocate(size)
+    /// Run `f` with a temporary buffer carved from this connection's arena.
+    /// (A closure is used because a plain `&mut [u8]` cannot outlive the
+    /// `RefCell` borrow that guards the arena.)
+    pub fn with_temp<R>(&self, size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+        let mut arena = self.arena.borrow_mut();
+        f(arena.allocate(size))
     }
     
     pub fn reset_temp(&self) {
@@ -304,7 +316,7 @@ fn main() {
     println!("Initial pool stats: {:?}\n", frame_pool.stats());
     
     // Create connections
-    let mut connections: Vec<WSConnection> = (0..10)
+    let connections: Vec<WSConnection> = (0..10)
         .map(|i| WSConnection::new(i))
         .collect();
     
@@ -348,9 +360,10 @@ fn main() {
     let conn = WSConnection::new(100);
     
     for i in 0..5 {
-        let buffer = conn.allocate_temp(1024);
-        let msg = format!("Temporary buffer {}", i);
-        buffer[0..msg.len()].copy_from_slice(msg.as_bytes());
+        conn.with_temp(1024, |buffer| {
+            let msg = format!("Temporary buffer {}", i);
+            buffer[0..msg.len()].copy_from_slice(msg.as_bytes());
+        });
         println!("Allocated temp buffer {}", i);
     }
     

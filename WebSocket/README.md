@@ -349,3 +349,9 @@ Combining REST APIs and WebSocket in unified gateway architecture
 
 [100. **Future of WebSocket**](docs/100_Future_Of_WebSocket.md)<br>
 WebTransport, HTTP/3, and evolution of real-time web communication
+
+
+## Appendix
+
+[A. **Additional Topics to Consider**](docs/00_Additional_Topics.md)<br>
+Suggested follow-up topics that are not covered in the main chapters

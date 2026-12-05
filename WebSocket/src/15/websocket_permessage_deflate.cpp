@@ -1,8 +1,10 @@
-#include <iostream>
-#include <vector>
+#include <algorithm>
+#include <cstdint>
 #include <cstring>
-#include <zlib.h>
+#include <iostream>
 #include <stdexcept>
+#include <vector>
+#include <zlib.h>
 
 // WebSocket frame header bits
 #define WS_FIN 0x80
@@ -11,123 +13,111 @@
 
 class PermessageDeflate {
 private:
-    z_stream deflate_stream;
-    z_stream inflate_stream;
-    bool server_no_context_takeover;
-    bool client_no_context_takeover;
+    z_stream deflate_stream{};
+    z_stream inflate_stream{};
     int window_bits;
-    
+    bool no_context_takeover;   // reset the LZ77 window after every message
+    static constexpr size_t kMaxMessageSize = 16 * 1024 * 1024;  // decompression-bomb guard
+
 public:
-    PermessageDeflate(int window_bits = 15, 
-                      bool no_context_takeover = false) 
+    PermessageDeflate(int window_bits = 15,
+                      bool no_context_takeover = false)
         : window_bits(window_bits),
-          server_no_context_takeover(no_context_takeover),
-          client_no_context_takeover(no_context_takeover) {
-        
-        // Initialize deflate stream (compression)
-        deflate_stream.zalloc = Z_NULL;
-        deflate_stream.zfree = Z_NULL;
-        deflate_stream.opaque = Z_NULL;
-        
+          no_context_takeover(no_context_takeover) {
+
+        // Initialize deflate stream (compression); negative window bits = raw DEFLATE
         if (deflateInit2(&deflate_stream, Z_DEFAULT_COMPRESSION,
-                        Z_DEFLATED, -window_bits, 8, 
+                        Z_DEFLATED, -window_bits, 8,
                         Z_DEFAULT_STRATEGY) != Z_OK) {
             throw std::runtime_error("Failed to initialize deflate");
         }
-        
+
         // Initialize inflate stream (decompression)
-        inflate_stream.zalloc = Z_NULL;
-        inflate_stream.zfree = Z_NULL;
-        inflate_stream.opaque = Z_NULL;
-        
         if (inflateInit2(&inflate_stream, -window_bits) != Z_OK) {
             deflateEnd(&deflate_stream);
             throw std::runtime_error("Failed to initialize inflate");
         }
     }
-    
+
     ~PermessageDeflate() {
         deflateEnd(&deflate_stream);
         inflateEnd(&inflate_stream);
     }
-    
+
+    PermessageDeflate(const PermessageDeflate&) = delete;
+    PermessageDeflate& operator=(const PermessageDeflate&) = delete;
+
     // Compress a message payload
     std::vector<uint8_t> compress(const std::vector<uint8_t>& data) {
-        if (client_no_context_takeover) {
+        if (no_context_takeover) {
             deflateReset(&deflate_stream);
         }
-        
-        std::vector<uint8_t> compressed;
-        compressed.resize(deflateBound(&deflate_stream, data.size()));
-        
+
+        std::vector<uint8_t> out;
         deflate_stream.next_in = const_cast<uint8_t*>(data.data());
-        deflate_stream.avail_in = data.size();
-        deflate_stream.next_out = compressed.data();
-        deflate_stream.avail_out = compressed.size();
-        
-        int ret = deflate(&deflate_stream, Z_SYNC_FLUSH);
-        if (ret != Z_OK && ret != Z_BUF_ERROR) {
-            throw std::runtime_error("Compression failed");
+        deflate_stream.avail_in = static_cast<uInt>(data.size());
+
+        // Keep calling deflate() with more room until the sync flush is complete
+        do {
+            const size_t old_size = out.size();
+            const size_t chunk = std::max<size_t>(256, data.size() / 2);
+            out.resize(old_size + chunk);
+            deflate_stream.next_out = out.data() + old_size;
+            deflate_stream.avail_out = static_cast<uInt>(chunk);
+
+            int ret = deflate(&deflate_stream, Z_SYNC_FLUSH);
+            if (ret != Z_OK && ret != Z_BUF_ERROR) {
+                throw std::runtime_error("Compression failed");
+            }
+            out.resize(old_size + chunk - deflate_stream.avail_out);
+        } while (deflate_stream.avail_out == 0);
+
+        // Remove the trailing 00 00 FF FF added by Z_SYNC_FLUSH (RFC 7692 7.2.1)
+        if (out.size() >= 4 &&
+            out[out.size() - 4] == 0x00 && out[out.size() - 3] == 0x00 &&
+            out[out.size() - 2] == 0xFF && out[out.size() - 1] == 0xFF) {
+            out.resize(out.size() - 4);
         }
-        
-        size_t compressed_size = compressed.size() - deflate_stream.avail_out;
-        
-        // Remove trailing 0x00 0x00 0xFF 0xFF from SYNC_FLUSH
-        if (compressed_size >= 4 &&
-            compressed[compressed_size - 4] == 0x00 &&
-            compressed[compressed_size - 3] == 0x00 &&
-            compressed[compressed_size - 2] == 0xFF &&
-            compressed[compressed_size - 1] == 0xFF) {
-            compressed_size -= 4;
-        }
-        
-        compressed.resize(compressed_size);
-        return compressed;
+        return out;
     }
-    
+
     // Decompress a message payload
     std::vector<uint8_t> decompress(const std::vector<uint8_t>& data) {
-        if (server_no_context_takeover) {
+        if (no_context_takeover) {
             inflateReset(&inflate_stream);
         }
-        
-        // Add back the trailing bytes for decompression
-        std::vector<uint8_t> data_with_tail = data;
-        data_with_tail.push_back(0x00);
-        data_with_tail.push_back(0x00);
-        data_with_tail.push_back(0xFF);
-        data_with_tail.push_back(0xFF);
-        
-        std::vector<uint8_t> decompressed;
-        decompressed.resize(data.size() * 4); // Initial estimate
-        
-        inflate_stream.next_in = data_with_tail.data();
-        inflate_stream.avail_in = data_with_tail.size();
-        inflate_stream.next_out = decompressed.data();
-        inflate_stream.avail_out = decompressed.size();
-        
-        int ret = Z_OK;
-        while (ret == Z_OK) {
-            ret = inflate(&inflate_stream, Z_SYNC_FLUSH);
-            
-            if (ret == Z_BUF_ERROR || 
-                (ret == Z_OK && inflate_stream.avail_out == 0)) {
-                size_t old_size = decompressed.size();
-                decompressed.resize(old_size * 2);
-                inflate_stream.next_out = decompressed.data() + old_size;
-                inflate_stream.avail_out = old_size;
-                ret = Z_OK;
+
+        // Add back the trailing bytes removed by the sender
+        std::vector<uint8_t> input = data;
+        input.insert(input.end(), {0x00, 0x00, 0xFF, 0xFF});
+
+        std::vector<uint8_t> out;
+        inflate_stream.next_in = input.data();
+        inflate_stream.avail_in = static_cast<uInt>(input.size());
+
+        // Loop until all input is consumed and the last call did not fill the buffer
+        do {
+            const size_t old_size = out.size();
+            const size_t chunk = std::max<size_t>(1024, data.size() * 4);
+            out.resize(old_size + chunk);
+            inflate_stream.next_out = out.data() + old_size;
+            inflate_stream.avail_out = static_cast<uInt>(chunk);
+
+            int ret = inflate(&inflate_stream, Z_SYNC_FLUSH);
+            if (ret != Z_OK && ret != Z_BUF_ERROR && ret != Z_STREAM_END) {
+                throw std::runtime_error("Decompression failed");
             }
-        }
-        
-        if (ret != Z_OK && ret != Z_STREAM_END) {
-            throw std::runtime_error("Decompression failed");
-        }
-        
-        decompressed.resize(decompressed.size() - inflate_stream.avail_out);
-        return decompressed;
+            out.resize(old_size + chunk - inflate_stream.avail_out);
+
+            if (out.size() > kMaxMessageSize) {
+                throw std::runtime_error("Decompressed message too large");
+            }
+            if (ret == Z_STREAM_END) break;
+        } while (inflate_stream.avail_in > 0 || inflate_stream.avail_out == 0);
+
+        return out;
     }
-    
+
     // Create WebSocket frame with compression
     std::vector<uint8_t> createCompressedFrame(const std::string& message) {
         std::vector<uint8_t> payload(message.begin(), message.end());

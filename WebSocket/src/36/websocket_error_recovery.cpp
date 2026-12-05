@@ -203,7 +203,7 @@ public:
     bool send(const std::string& data) {
         if (state_ != State::CONNECTED) {
             message_buffer_.push(data);
-            std::cout << "Message buffered (state: " << static_cast<int>(state_) << ")\n";
+            std::cout << "Message buffered (state: " << static_cast<int>(state_.load()) << ")\n";
             return false;
         }
 

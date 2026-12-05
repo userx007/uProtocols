@@ -136,11 +136,15 @@ public:
         // Extended payload length
         if (payload_len == 126) {
             if (length < offset + 2) return false;
-            frame.payload_length = ntohs(*reinterpret_cast<const uint16_t*>(data + offset));
+            uint16_t len16;
+            std::memcpy(&len16, data + offset, sizeof(len16));
+            frame.payload_length = ntohs(len16);
             offset += 2;
         } else if (payload_len == 127) {
             if (length < offset + 8) return false;
-            frame.payload_length = be64toh(*reinterpret_cast<const uint64_t*>(data + offset));
+            uint64_t len64;
+            std::memcpy(&len64, data + offset, sizeof(len64));
+            frame.payload_length = be64toh(len64);
             offset += 8;
         } else {
             frame.payload_length = payload_len;
@@ -149,12 +153,12 @@ public:
         // Masking key
         if (frame.masked) {
             if (length < offset + 4) return false;
-            frame.masking_key = *reinterpret_cast<const uint32_t*>(data + offset);
+            std::memcpy(&frame.masking_key, data + offset, sizeof(frame.masking_key));
             offset += 4;
         }
 
         // Payload data
-        if (length < offset + frame.payload_length) {
+        if (length - offset < frame.payload_length) {  // overflow-safe: offset <= length here
             return false;
         }
 
@@ -399,7 +403,7 @@ impl WebSocketFrame {
         };
 
         // Payload
-        if data.len() < offset + payload_len as usize {
+        if data.len().saturating_sub(offset) < payload_len as usize {  // overflow-safe
             return Err("Incomplete payload".to_string());
         }
 

@@ -33,267 +33,202 @@ Memory ordering defines how operations become visible to other threads:
 ## C/C++ Implementation
 
 ```cpp
-#include <stdatomic.h>
-#include <stdlib.h>
-#include <stdbool.h>
-#include <string.h>
+// Lock-free message queues for WebSocket servers (C++17)
+//
+//   * MpscQueue  - multiple producers, single consumer (Vyukov intrusive MPSC)
+//   * SpscRing   - single producer, single consumer ring buffer
+//
+// Build:  g++ -std=c++17 -O2 -pthread -Wall -Wextra lock_free_queue_for_websocket_messages.cpp -o lockfree_queue
 
-// WebSocket message structure
-typedef struct {
-    char* data;
-    size_t length;
-    int connection_id;
-} ws_message_t;
+#include <atomic>
+#include <cstddef>
+#include <cstdio>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
 
-// Lock-free queue node
-typedef struct queue_node {
-    ws_message_t message;
-    _Atomic(struct queue_node*) next;
-} queue_node_t;
+// WebSocket message handed from I/O threads to a worker
+struct WsMessage {
+    std::string data;
+    int connection_id = 0;
+};
 
-// Lock-free MPSC (Multiple Producer Single Consumer) queue
-typedef struct {
-    _Atomic(queue_node_t*) head;  // Consumer reads from head
-    _Atomic(queue_node_t*) tail;  // Producers write to tail
-    _Atomic size_t count;          // Approximate count for monitoring
-} lockfree_queue_t;
-
-// Initialize the queue
-lockfree_queue_t* queue_create() {
-    lockfree_queue_t* q = malloc(sizeof(lockfree_queue_t));
-    
-    // Create dummy node to simplify implementation
-    queue_node_t* dummy = malloc(sizeof(queue_node_t));
-    atomic_store(&dummy->next, NULL);
-    
-    atomic_store(&q->head, dummy);
-    atomic_store(&q->tail, dummy);
-    atomic_store(&q->count, 0);
-    
-    return q;
-}
-
-// Enqueue a message (thread-safe for multiple producers)
-bool queue_enqueue(lockfree_queue_t* q, const ws_message_t* msg) {
-    // Allocate new node
-    queue_node_t* node = malloc(sizeof(queue_node_t));
-    if (!node) return false;
-    
-    // Copy message data
-    node->message.data = malloc(msg->length);
-    if (!node->message.data) {
-        free(node);
-        return false;
+// ============ MPSC QUEUE (Vyukov) ============
+//
+// Producers publish with ONE atomic exchange on `head_` and then link the
+// previous node to the new one. The consumer only touches `tail_`, which is
+// private to it. A producer's last access to a node is the store to its
+// `next` pointer, and the consumer frees a node only after it has seen a
+// non-null `next` - so plain `delete` is safe (no ABA, no use-after-free).
+//
+// Note: between a producer's exchange and its `next` store the queue can look
+// empty to the consumer even though an element is "in flight". That is
+// harmless - the consumer simply retries on its next poll.
+class MpscQueue {
+public:
+    MpscQueue() {
+        Node* stub = new Node();
+        head_.store(stub, std::memory_order_relaxed);
+        tail_ = stub;
     }
-    memcpy(node->message.data, msg->data, msg->length);
-    node->message.length = msg->length;
-    node->message.connection_id = msg->connection_id;
-    
-    atomic_store(&node->next, NULL);
-    
-    // Atomically append to tail using CAS loop
-    queue_node_t* prev_tail;
-    queue_node_t* expected_null;
-    
-    while (true) {
-        prev_tail = atomic_load(&q->tail);
-        expected_null = NULL;
-        
-        // Try to link our node after current tail
-        if (atomic_compare_exchange_weak(&prev_tail->next, &expected_null, node)) {
-            // Successfully linked, now try to update tail pointer
-            // This may fail if another thread already updated it, which is fine
-            atomic_compare_exchange_strong(&q->tail, &prev_tail, node);
-            atomic_fetch_add(&q->count, 1);
-            return true;
+
+    ~MpscQueue() {
+        WsMessage tmp;
+        while (try_dequeue(tmp)) {}
+        delete tail_;  // the remaining stub node
+    }
+
+    MpscQueue(const MpscQueue&) = delete;
+    MpscQueue& operator=(const MpscQueue&) = delete;
+
+    // Thread-safe for any number of producers (wait-free).
+    void enqueue(WsMessage msg) {
+        Node* node = new Node();
+        node->msg = std::move(msg);
+        count_.fetch_add(1, std::memory_order_relaxed);
+        Node* prev = head_.exchange(node, std::memory_order_acq_rel);
+        prev->next.store(node, std::memory_order_release);
+    }
+
+    // Single consumer thread only.
+    bool try_dequeue(WsMessage& out) {
+        Node* next = tail_->next.load(std::memory_order_acquire);
+        if (next == nullptr) {
+            return false;  // empty (or a producer is mid-publish)
         }
-        
-        // Another thread modified tail, help move tail pointer forward
-        queue_node_t* next = atomic_load(&prev_tail->next);
-        if (next) {
-            atomic_compare_exchange_strong(&q->tail, &prev_tail, next);
+        out = std::move(next->msg);
+        delete tail_;      // old stub / consumed node
+        tail_ = next;      // `next` becomes the new stub
+        count_.fetch_sub(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    // Approximate size, for monitoring only.
+    size_t size_approx() const { return count_.load(std::memory_order_relaxed); }
+
+private:
+    struct Node {
+        std::atomic<Node*> next{nullptr};
+        WsMessage msg;
+    };
+
+    std::atomic<Node*> head_;                 // producers: most recently added node
+    alignas(64) Node* tail_;                  // consumer only: current stub
+    alignas(64) std::atomic<size_t> count_{0};
+};
+
+// ============ SPSC RING BUFFER ============
+// One producer thread, one consumer thread. One slot is kept free to tell
+// "full" from "empty", so usable capacity is `capacity - 1`.
+class SpscRing {
+public:
+    explicit SpscRing(size_t capacity) : buf_(capacity < 2 ? 2 : capacity), cap_(buf_.size()) {}
+
+    // Takes an rvalue reference so the caller's message is only moved from on success.
+    bool push(WsMessage&& msg) {
+        const size_t w = write_pos_.load(std::memory_order_relaxed);
+        const size_t next_w = (w + 1) % cap_;
+        if (next_w == read_pos_.load(std::memory_order_acquire)) {
+            return false;  // full
         }
+        buf_[w] = std::move(msg);
+        write_pos_.store(next_w, std::memory_order_release);  // publish to consumer
+        return true;
     }
-}
 
-// Dequeue a message (single consumer only)
-bool queue_dequeue(lockfree_queue_t* q, ws_message_t* msg) {
-    queue_node_t* head = atomic_load(&q->head);
-    queue_node_t* next = atomic_load(&head->next);
-    
-    if (next == NULL) {
-        return false;  // Queue is empty
+    bool pop(WsMessage& out) {
+        const size_t r = read_pos_.load(std::memory_order_relaxed);
+        if (r == write_pos_.load(std::memory_order_acquire)) {
+            return false;  // empty
+        }
+        out = std::move(buf_[r]);
+        read_pos_.store((r + 1) % cap_, std::memory_order_release);  // free the slot
+        return true;
     }
-    
-    // Copy message out
-    *msg = next->message;
-    
-    // Move head pointer forward
-    atomic_store(&q->head, next);
-    atomic_fetch_sub(&q->count, 1);
-    
-    // Free old head (dummy node)
-    free(head);
-    
-    return true;
-}
 
-// Get approximate queue size
-size_t queue_size(lockfree_queue_t* q) {
-    return atomic_load(&q->count);
-}
+private:
+    std::vector<WsMessage> buf_;
+    const size_t cap_;
+    alignas(64) std::atomic<size_t> write_pos_{0};
+    alignas(64) std::atomic<size_t> read_pos_{0};
+};
 
-// Clean up queue
-void queue_destroy(lockfree_queue_t* q) {
-    ws_message_t msg;
-    while (queue_dequeue(q, &msg)) {
-        free(msg.data);
-    }
-    
-    queue_node_t* head = atomic_load(&q->head);
-    free(head);
-    free(q);
-}
-
-// ============ LOCK-FREE RING BUFFER (SPSC) ============
-// Single Producer Single Consumer - more efficient for point-to-point
-
-typedef struct {
-    ws_message_t* buffer;
-    size_t capacity;
-    _Atomic size_t write_pos;
-    _Atomic size_t read_pos;
-} lockfree_ringbuffer_t;
-
-lockfree_ringbuffer_t* ringbuffer_create(size_t capacity) {
-    lockfree_ringbuffer_t* rb = malloc(sizeof(lockfree_ringbuffer_t));
-    rb->buffer = calloc(capacity, sizeof(ws_message_t));
-    rb->capacity = capacity;
-    atomic_store(&rb->write_pos, 0);
-    atomic_store(&rb->read_pos, 0);
-    return rb;
-}
-
-bool ringbuffer_push(lockfree_ringbuffer_t* rb, const ws_message_t* msg) {
-    size_t w = atomic_load_explicit(&rb->write_pos, memory_order_relaxed);
-    size_t r = atomic_load_explicit(&rb->read_pos, memory_order_acquire);
-    size_t next_w = (w + 1) % rb->capacity;
-    
-    if (next_w == r) {
-        return false;  // Buffer full
-    }
-    
-    // Copy message
-    rb->buffer[w].data = malloc(msg->length);
-    memcpy(rb->buffer[w].data, msg->data, msg->length);
-    rb->buffer[w].length = msg->length;
-    rb->buffer[w].connection_id = msg->connection_id;
-    
-    // Release write to make it visible to consumer
-    atomic_store_explicit(&rb->write_pos, next_w, memory_order_release);
-    return true;
-}
-
-bool ringbuffer_pop(lockfree_ringbuffer_t* rb, ws_message_t* msg) {
-    size_t r = atomic_load_explicit(&rb->read_pos, memory_order_relaxed);
-    size_t w = atomic_load_explicit(&rb->write_pos, memory_order_acquire);
-    
-    if (r == w) {
-        return false;  // Buffer empty
-    }
-    
-    *msg = rb->buffer[r];
-    
-    // Release read position
-    size_t next_r = (r + 1) % rb->capacity;
-    atomic_store_explicit(&rb->read_pos, next_r, memory_order_release);
-    return true;
-}
-
-void ringbuffer_destroy(lockfree_ringbuffer_t* rb) {
-    ws_message_t msg;
-    while (ringbuffer_pop(rb, &msg)) {
-        free(msg.data);
-    }
-    free(rb->buffer);
-    free(rb);
-}
-
-// ============ USAGE EXAMPLE ============
-
-#include <pthread.h>
-#include <stdio.h>
-
-typedef struct {
-    lockfree_queue_t* queue;
-    int thread_id;
-} producer_args_t;
-
-void* producer_thread(void* arg) {
-    producer_args_t* args = (producer_args_t*)arg;
-    
-    for (int i = 0; i < 1000; i++) {
-        char buffer[128];
-        snprintf(buffer, sizeof(buffer), 
-                "Message %d from thread %d", i, args->thread_id);
-        
-        ws_message_t msg = {
-            .data = buffer,
-            .length = strlen(buffer) + 1,
-            .connection_id = args->thread_id * 1000 + i
-        };
-        
-        queue_enqueue(args->queue, &msg);
-    }
-    
-    return NULL;
-}
+// ============ USAGE EXAMPLE / SELF-TEST ============
 
 int main() {
-    lockfree_queue_t* queue = queue_create();
-    
-    // Create multiple producer threads
-    pthread_t threads[4];
-    producer_args_t args[4];
-    
-    for (int i = 0; i < 4; i++) {
-        args[i].queue = queue;
-        args[i].thread_id = i;
-        pthread_create(&threads[i], NULL, producer_thread, &args[i]);
+    constexpr int kProducers = 4;
+    constexpr int kPerProducer = 1000;
+    constexpr int kExpected = kProducers * kPerProducer;
+
+    // --- MPSC: 4 producers, 1 consumer (this thread) ---
+    MpscQueue queue;
+    std::vector<std::thread> producers;
+    for (int p = 0; p < kProducers; ++p) {
+        producers.emplace_back([&queue, p] {
+            for (int i = 0; i < kPerProducer; ++i) {
+                queue.enqueue({"Message " + std::to_string(i) + " from thread " + std::to_string(p),
+                               p * kPerProducer + i});
+            }
+        });
     }
-    
-    // Consumer processes messages
-    ws_message_t msg;
+
     int processed = 0;
-    int expected = 4000;  // 4 threads * 1000 messages
-    
-    while (processed < expected) {
-        if (queue_dequeue(queue, &msg)) {
-            printf("Processed: conn=%d, data=%s\n", 
-                   msg.connection_id, msg.data);
-            free(msg.data);
-            processed++;
+    int last_seq[kProducers];
+    for (int& s : last_seq) s = -1;
+    bool order_ok = true;
+
+    WsMessage msg;
+    while (processed < kExpected) {
+        if (queue.try_dequeue(msg)) {
+            const int producer = msg.connection_id / kPerProducer;
+            const int seq = msg.connection_id % kPerProducer;
+            if (seq != last_seq[producer] + 1) order_ok = false;  // per-producer FIFO
+            last_seq[producer] = seq;
+            ++processed;
+        } else {
+            std::this_thread::yield();
         }
     }
-    
-    // Wait for producers
-    for (int i = 0; i < 4; i++) {
-        pthread_join(threads[i], NULL);
+    for (auto& t : producers) t.join();
+    std::printf("MPSC: processed=%d, per-producer FIFO order %s, leftover=%zu\n",
+                processed, order_ok ? "OK" : "VIOLATED", queue.size_approx());
+
+    // --- SPSC: 1 producer thread, 1 consumer (this thread) ---
+    SpscRing ring(64);
+    std::thread producer([&ring] {
+        for (int i = 0; i < kPerProducer; ++i) {
+            WsMessage m{"frame " + std::to_string(i), i};
+            while (!ring.push(std::move(m))) {
+                std::this_thread::yield();  // ring full - retry; m is untouched
+            }
+        }
+    });
+    int received = 0;
+    bool spsc_ok = true;
+    while (received < kPerProducer) {
+        if (ring.pop(msg)) {
+            if (msg.connection_id != received) spsc_ok = false;
+            ++received;
+        } else {
+            std::this_thread::yield();
+        }
     }
-    
-    queue_destroy(queue);
-    printf("Total processed: %d\n", processed);
-    
-    return 0;
+    producer.join();
+    std::printf("SPSC: received=%d, order %s\n", received, spsc_ok ? "OK" : "VIOLATED");
+
+    return (order_ok && spsc_ok && processed == kExpected) ? 0 : 1;
 }
 ```
 
 ## Rust Implementation
 
 ```rust
-use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use std::cell::UnsafeCell;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::thread;
 
 // WebSocket message structure
 #[derive(Clone, Debug)]
@@ -302,131 +237,102 @@ pub struct WebSocketMessage {
     pub connection_id: usize,
 }
 
-// Lock-free queue node
+/// Panics instead of causing undefined behaviour when a "single thread only"
+/// side of a queue is entered concurrently. Costs one atomic swap per call.
+struct SingleThreadGuard<'a>(&'a AtomicBool);
+
+impl<'a> SingleThreadGuard<'a> {
+    fn enter(flag: &'a AtomicBool, what: &str) -> Self {
+        if flag.swap(true, Ordering::Acquire) {
+            panic!("{what} called concurrently - this side supports one thread only");
+        }
+        SingleThreadGuard(flag)
+    }
+}
+
+impl Drop for SingleThreadGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+// ============ LOCK-FREE MPSC QUEUE (Vyukov) ============
+//
+// Producers publish with ONE atomic swap on `head` and then link the previous
+// node to the new one (wait-free). The consumer only touches `tail`, which is
+// private to it. A producer's last access to a node is the store into its
+// `next` pointer, and the consumer frees a node only after it has seen a
+// non-null `next` - so nodes can be freed immediately with no ABA problem and
+// no use-after-free (the classic Michael-Scott queue cannot do this safely
+// without hazard pointers or epochs).
+//
+// Between a producer's swap and its `next` store the queue may look empty to
+// the consumer even though an element is "in flight"; the consumer simply
+// polls again.
+
 struct QueueNode {
     message: Option<WebSocketMessage>,
     next: AtomicPtr<QueueNode>,
 }
 
 impl QueueNode {
-    fn new(message: WebSocketMessage) -> Self {
-        QueueNode {
-            message: Some(message),
+    fn new(message: Option<WebSocketMessage>) -> *mut QueueNode {
+        Box::into_raw(Box::new(QueueNode {
+            message,
             next: AtomicPtr::new(ptr::null_mut()),
-        }
-    }
-
-    fn dummy() -> Self {
-        QueueNode {
-            message: None,
-            next: AtomicPtr::new(ptr::null_mut()),
-        }
+        }))
     }
 }
 
-// Lock-free MPSC queue (Multiple Producer Single Consumer)
 pub struct LockFreeQueue {
-    head: AtomicPtr<QueueNode>,
-    tail: AtomicPtr<QueueNode>,
-    count: AtomicUsize,
+    head: AtomicPtr<QueueNode>,       // producers swap the newest node in here
+    tail: UnsafeCell<*mut QueueNode>, // consumer only: current stub node
+    consuming: AtomicBool,            // enforces the single-consumer contract
+    count: AtomicUsize,               // approximate size for monitoring
 }
+
+// SAFETY: `tail` is only accessed inside `dequeue`, which is serialised by the
+// `consuming` guard; every other field is atomic.
+unsafe impl Send for LockFreeQueue {}
+unsafe impl Sync for LockFreeQueue {}
 
 impl LockFreeQueue {
     pub fn new() -> Arc<Self> {
-        let dummy = Box::into_raw(Box::new(QueueNode::dummy()));
-        
+        let stub = QueueNode::new(None);
         Arc::new(LockFreeQueue {
-            head: AtomicPtr::new(dummy),
-            tail: AtomicPtr::new(dummy),
+            head: AtomicPtr::new(stub),
+            tail: UnsafeCell::new(stub),
+            consuming: AtomicBool::new(false),
             count: AtomicUsize::new(0),
         })
     }
 
-    /// Enqueue a message (safe for multiple producers)
+    /// Enqueue a message (safe for any number of producer threads).
     pub fn enqueue(&self, message: WebSocketMessage) {
-        let node = Box::into_raw(Box::new(QueueNode::new(message)));
-
-        loop {
-            let tail = self.tail.load(Ordering::Acquire);
-            let next = unsafe { (*tail).next.load(Ordering::Acquire) };
-
-            // Check if tail is still the actual tail
-            if tail == self.tail.load(Ordering::Acquire) {
-                if next.is_null() {
-                    // Try to link new node at the end
-                    if unsafe {
-                        (*tail).next.compare_exchange(
-                            ptr::null_mut(),
-                            node,
-                            Ordering::Release,
-                            Ordering::Acquire,
-                        ).is_ok()
-                    } {
-                        // Successfully linked, try to swing tail to new node
-                        let _ = self.tail.compare_exchange(
-                            tail,
-                            node,
-                            Ordering::Release,
-                            Ordering::Acquire,
-                        );
-                        
-                        self.count.fetch_add(1, Ordering::Relaxed);
-                        return;
-                    }
-                } else {
-                    // Tail is lagging, help move it forward
-                    let _ = self.tail.compare_exchange(
-                        tail,
-                        next,
-                        Ordering::Release,
-                        Ordering::Acquire,
-                    );
-                }
-            }
-        }
+        let node = QueueNode::new(Some(message));
+        self.count.fetch_add(1, Ordering::Relaxed);
+        let prev = self.head.swap(node, Ordering::AcqRel);
+        // SAFETY: `prev` cannot be freed before this store: the consumer only
+        // frees a node after observing a non-null `next`.
+        unsafe { (*prev).next.store(node, Ordering::Release) };
     }
 
-    /// Dequeue a message (single consumer only)
+    /// Dequeue a message. Only ONE thread may call this at a time
+    /// (concurrent calls panic rather than corrupt the queue).
     pub fn dequeue(&self) -> Option<WebSocketMessage> {
-        loop {
-            let head = self.head.load(Ordering::Acquire);
-            let tail = self.tail.load(Ordering::Acquire);
-            let next = unsafe { (*head).next.load(Ordering::Acquire) };
-
-            if head == self.head.load(Ordering::Acquire) {
-                if head == tail {
-                    if next.is_null() {
-                        return None; // Queue is empty
-                    }
-                    // Tail is lagging, help move it forward
-                    let _ = self.tail.compare_exchange(
-                        tail,
-                        next,
-                        Ordering::Release,
-                        Ordering::Acquire,
-                    );
-                } else {
-                    // Read value before CAS
-                    let message = unsafe { (*next).message.clone() };
-                    
-                    // Try to swing head to next node
-                    if self.head.compare_exchange(
-                        head,
-                        next,
-                        Ordering::Release,
-                        Ordering::Acquire,
-                    ).is_ok() {
-                        self.count.fetch_sub(1, Ordering::Relaxed);
-                        
-                        // Free old head
-                        unsafe {
-                            drop(Box::from_raw(head));
-                        }
-                        
-                        return message;
-                    }
-                }
+        let _guard = SingleThreadGuard::enter(&self.consuming, "LockFreeQueue::dequeue");
+        // SAFETY: exclusive access to `tail` is guaranteed by the guard above.
+        unsafe {
+            let tail = *self.tail.get();
+            let next = (*tail).next.load(Ordering::Acquire);
+            if next.is_null() {
+                return None; // empty (or a producer is mid-publish)
             }
+            let message = (*next).message.take();
+            *self.tail.get() = next; // `next` becomes the new stub
+            drop(Box::from_raw(tail)); // free the old stub
+            self.count.fetch_sub(1, Ordering::Relaxed);
+            message
         }
     }
 
@@ -442,45 +348,51 @@ impl LockFreeQueue {
 impl Drop for LockFreeQueue {
     fn drop(&mut self) {
         while self.dequeue().is_some() {}
-        
-        // Free dummy node
-        let head = self.head.load(Ordering::Acquire);
-        if !head.is_null() {
-            unsafe {
-                drop(Box::from_raw(head));
-            }
+        // Free the remaining stub node
+        let stub = *self.tail.get_mut();
+        if !stub.is_null() {
+            // SAFETY: we have `&mut self`, so nothing else can reach the node.
+            unsafe { drop(Box::from_raw(stub)) };
         }
     }
 }
 
-unsafe impl Send for LockFreeQueue {}
-unsafe impl Sync for LockFreeQueue {}
-
 // ============ LOCK-FREE RING BUFFER (SPSC) ============
+// One producer thread and one consumer thread. One slot stays free to tell
+// "full" from "empty", so the usable capacity is `capacity - 1`.
 
 pub struct LockFreeRingBuffer {
-    buffer: Vec<Option<WebSocketMessage>>,
+    buffer: Vec<UnsafeCell<Option<WebSocketMessage>>>,
     capacity: usize,
     write_pos: AtomicUsize,
     read_pos: AtomicUsize,
+    producing: AtomicBool,
+    consuming: AtomicBool,
 }
+
+// SAFETY: a slot is written only by the producer before it publishes
+// `write_pos` (Release) and read only by the consumer after observing it
+// (Acquire); the guards enforce one thread per side.
+unsafe impl Send for LockFreeRingBuffer {}
+unsafe impl Sync for LockFreeRingBuffer {}
 
 impl LockFreeRingBuffer {
     pub fn new(capacity: usize) -> Arc<Self> {
-        let mut buffer = Vec::with_capacity(capacity);
-        for _ in 0..capacity {
-            buffer.push(None);
-        }
+        let capacity = capacity.max(2); // need at least one usable slot
+        let buffer = (0..capacity).map(|_| UnsafeCell::new(None)).collect();
 
         Arc::new(LockFreeRingBuffer {
             buffer,
             capacity,
             write_pos: AtomicUsize::new(0),
             read_pos: AtomicUsize::new(0),
+            producing: AtomicBool::new(false),
+            consuming: AtomicBool::new(false),
         })
     }
 
     pub fn push(&self, message: WebSocketMessage) -> Result<(), WebSocketMessage> {
+        let _guard = SingleThreadGuard::enter(&self.producing, "LockFreeRingBuffer::push");
         let w = self.write_pos.load(Ordering::Relaxed);
         let r = self.read_pos.load(Ordering::Acquire);
         let next_w = (w + 1) % self.capacity;
@@ -489,18 +401,15 @@ impl LockFreeRingBuffer {
             return Err(message); // Buffer full
         }
 
-        // Safety: We have exclusive access to this slot
-        unsafe {
-            let slot = &self.buffer[w] as *const Option<WebSocketMessage> 
-                as *mut Option<WebSocketMessage>;
-            *slot = Some(message);
-        }
+        // SAFETY: slot `w` is owned by the producer until `write_pos` is published.
+        unsafe { *self.buffer[w].get() = Some(message) };
 
         self.write_pos.store(next_w, Ordering::Release);
         Ok(())
     }
 
     pub fn pop(&self) -> Option<WebSocketMessage> {
+        let _guard = SingleThreadGuard::enter(&self.consuming, "LockFreeRingBuffer::pop");
         let r = self.read_pos.load(Ordering::Relaxed);
         let w = self.write_pos.load(Ordering::Acquire);
 
@@ -508,33 +417,29 @@ impl LockFreeRingBuffer {
             return None; // Buffer empty
         }
 
-        // Safety: We have exclusive access to this slot
-        let message = unsafe {
-            let slot = &self.buffer[r] as *const Option<WebSocketMessage> 
-                as *mut Option<WebSocketMessage>;
-            (*slot).take()
-        };
+        // SAFETY: slot `r` was published by the producer and is owned by the
+        // consumer until `read_pos` advances.
+        let message = unsafe { (*self.buffer[r].get()).take() };
 
-        let next_r = (r + 1) % self.capacity;
-        self.read_pos.store(next_r, Ordering::Release);
-
+        self.read_pos.store((r + 1) % self.capacity, Ordering::Release);
         message
     }
 
     pub fn len(&self) -> usize {
-        let w = self.write_pos.load(Ordering::Relaxed);
-        let r = self.read_pos.load(Ordering::Relaxed);
-        
+        let w = self.write_pos.load(Ordering::Acquire);
+        let r = self.read_pos.load(Ordering::Acquire);
+
         if w >= r {
             w - r
         } else {
             self.capacity - r + w
         }
     }
-}
 
-unsafe impl Send for LockFreeRingBuffer {}
-unsafe impl Sync for LockFreeRingBuffer {}
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
 
 // ============ USAGE EXAMPLE ============
 
@@ -686,6 +591,38 @@ impl WebSocketMessageBroker {
             .and_then(|buf| buf.pop())
     }
 }
+
+
+fn main() {
+    // Demo: 4 producers feed the MPSC queue, this thread consumes.
+    let queue = LockFreeQueue::new();
+    let producers: Vec<_> = (0..4usize)
+        .map(|id| {
+            let q = Arc::clone(&queue);
+            thread::spawn(move || {
+                for i in 0..1000usize {
+                    q.enqueue(WebSocketMessage {
+                        data: format!("Message {} from thread {}", i, id).into_bytes(),
+                        connection_id: id * 1000 + i,
+                    });
+                }
+            })
+        })
+        .collect();
+
+    let mut processed = 0;
+    while processed < 4000 {
+        if queue.dequeue().is_some() {
+            processed += 1;
+        } else {
+            thread::yield_now();
+        }
+    }
+    for p in producers {
+        p.join().unwrap();
+    }
+    println!("Total processed: {}", processed);
+}
 ```
 
 ## Advanced Lock-Free Techniques
@@ -704,6 +641,7 @@ Rust's ownership system provides advantages here, but for lock-free structures y
 ```rust
 // Using crossbeam's epoch-based reclamation
 use crossbeam_epoch::{self as epoch, Atomic, Owned};
+use std::sync::atomic::Ordering;
 
 pub struct LockFreeStack<T> {
     head: Atomic<Node<T>>,
@@ -745,10 +683,10 @@ impl<T> LockFreeStack<T> {
 ## Performance Characteristics
 
 ### Throughput Comparison
-Under high contention (8 threads, 1M operations):
-- **Mutex-based queue**: ~2M ops/sec
-- **Lock-free MPSC**: ~15M ops/sec (7.5x faster)
-- **Lock-free SPSC ring**: ~40M ops/sec (20x faster)
+Illustrative orders of magnitude under high contention (8 threads, 1M operations). Real numbers depend heavily on CPU, core topology, message size and allocator, so benchmark on your own hardware before relying on them:
+- **Mutex-based queue**: roughly 2M ops/sec
+- **Lock-free MPSC**: roughly 15M ops/sec (several times faster)
+- **Lock-free SPSC ring**: roughly 40M ops/sec (the fastest option)
 
 ### When to Use Each Structure
 
@@ -791,12 +729,12 @@ Lock-free data structures eliminate blocking in WebSocket systems, providing:
 - **Scalability**: Performance improves with more cores
 - **Predictability**: No lock contention or priority inversion
 - **Resilience**: Thread failures don't block others
-- **Throughput**: 7-20x faster than mutex-based approaches under contention
+- **Throughput**: typically several times higher than mutex-based approaches under contention (measure your own workload)
 
 **Key Implementations**:
 - **MPSC Queue**: Multiple WebSocket handlers → single message processor
 - **SPSC Ring Buffer**: Dedicated fast path for individual connections
-- **Atomic operations**: CAS loops with appropriate memory ordering
+- **Atomic operations**: compare-and-swap or atomic exchange with appropriate memory ordering
 
 **Critical Considerations**:
 - Choose SPSC for point-to-point (fastest)

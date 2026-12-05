@@ -693,7 +693,7 @@ impl RedisPubSub {
     
     fn publish(&self, message: &str) -> Result<(), redis::RedisError> {
         let mut con = self.client.get_connection()?;
-        con.publish(&self.channel, message)?;
+        let _: () = con.publish(&self.channel, message)?;
         Ok(())
     }
     

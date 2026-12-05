@@ -190,7 +190,7 @@ void cleanup_connection(ws_connection_t *conn) {
 // Example usage
 int main() {
     ws_connection_t conn;
-    conn.socket_fd = /* your connected socket */;
+    conn.socket_fd = -1;  /* replace with your connected socket */
     conn.last_activity = time(NULL);
     conn.last_ping_sent = 0;
     conn.awaiting_pong = 0;

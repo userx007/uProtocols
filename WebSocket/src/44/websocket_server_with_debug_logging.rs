@@ -111,7 +111,7 @@ async fn handle_connection(stream: TcpStream, addr: SocketAddr) {
                     Message::Close(frame) => {
                         if let Some(cf) = frame {
                             info!(
-                                code = cf.code.into(),
+                                code = u16::from(cf.code),
                                 reason = %cf.reason,
                                 "Received close frame from {}",
                                 addr

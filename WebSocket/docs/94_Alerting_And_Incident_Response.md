@@ -375,7 +375,7 @@ use tokio::time::interval;
 use serde::{Deserialize, Serialize};
 
 // Metrics structure
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WebSocketMetrics {
     pub active_connections: u64,
     pub total_connections: u64,
@@ -385,7 +385,25 @@ pub struct WebSocketMetrics {
     pub avg_latency_ms: f64,
     pub cpu_usage: f64,
     pub memory_usage_mb: f64,
+    #[serde(skip, default = "Instant::now")]
     pub last_updated: Instant,
+}
+
+// Instant has no Default impl, so provide one by hand
+impl Default for WebSocketMetrics {
+    fn default() -> Self {
+        Self {
+            active_connections: 0,
+            total_connections: 0,
+            failed_connections: 0,
+            messages_sent: 0,
+            messages_received: 0,
+            avg_latency_ms: 0.0,
+            cpu_usage: 0.0,
+            memory_usage_mb: 0.0,
+            last_updated: Instant::now(),
+        }
+    }
 }
 
 impl WebSocketMetrics {
@@ -571,10 +589,15 @@ impl AlertingSystem {
     async fn evaluate_all_rules(&mut self) {
         let metrics = self.metrics.read().unwrap().clone();
         
+        // Collect first: handle_alert() needs &mut self while the rules are borrowed
+        let mut alerts = Vec::new();
         for rule in &mut self.rules {
             if let Some(alert) = rule.evaluate(&metrics) {
-                self.handle_alert(alert).await;
+                alerts.push(alert);
             }
+        }
+        for alert in alerts {
+            self.handle_alert(alert).await;
         }
         
         // Print current metrics
@@ -605,7 +628,7 @@ impl AlertingSystem {
                 format!("Critical: {}", alert.rule_name),
                 alert.message.clone(),
                 alert.severity,
-                vec![alert],
+                vec![alert.clone()],
             );
         }
         

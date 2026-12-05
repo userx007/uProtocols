@@ -27,7 +27,7 @@ Implementing increasingly longer delays between reconnection attempts to avoid o
 
 Here's a robust WebSocket connection migration implementation using libwebsockets:
 
-```c
+```cpp
 #include <libwebsockets.h>
 #include <string>
 #include <queue>
@@ -101,6 +101,7 @@ public:
         info.gid = -1;
         info.uid = -1;
         info.options = LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT;
+        info.user = this;  // lets callbacks find us via lws_context_user()
         
         context = lws_create_context(&info);
         if (!context) {
@@ -316,6 +317,7 @@ struct lws_protocols WebSocketMigration::protocols[] = {
            void *user, void *in, size_t len) -> int {
             WebSocketMigration* client = 
                 (WebSocketMigration*)lws_context_user(lws_get_context(wsi));
+            if (!client) return 0;
             
             switch (reason) {
                 case LWS_CALLBACK_CLIENT_ESTABLISHED:
@@ -385,7 +387,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 // Connection state enum
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum ConnectionState {
     Disconnected,
     Connecting,

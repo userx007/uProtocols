@@ -202,6 +202,9 @@ void ws_connection_destroy(ws_connection_t* conn) {
 #include <memory>
 #include <vector>
 #include <string>
+#include <cstdint>
+#include <sys/socket.h>
+#include <unistd.h>
 
 class ThreadSafeWebSocket {
 private:

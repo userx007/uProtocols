@@ -53,22 +53,23 @@ public:
         return true;
     }
     
-    // Sanitize username - alphanumeric and underscores only
+    // Validate username - ASCII letters, digits and underscores only.
+    // Invalid names are rejected (empty string) rather than "cleaned up":
+    // silently stripping characters would let "ad@min" become "admin".
     static std::string sanitizeUsername(const std::string& username) {
-        if (username.length() > MAX_USERNAME_LENGTH) {
+        if (username.empty() || username.length() > MAX_USERNAME_LENGTH) {
             return "";
         }
         
-        std::string sanitized;
-        sanitized.reserve(username.length());
-        
         for (char c : username) {
-            if (std::isalnum(static_cast<unsigned char>(c)) || c == '_') {
-                sanitized += c;
+            const unsigned char uc = static_cast<unsigned char>(c);
+            if (!((uc >= 'a' && uc <= 'z') || (uc >= 'A' && uc <= 'Z') ||
+                  (uc >= '0' && uc <= '9') || uc == '_')) {
+                return "";
             }
         }
         
-        return sanitized;
+        return username;
     }
     
     // Validate and sanitize channel name

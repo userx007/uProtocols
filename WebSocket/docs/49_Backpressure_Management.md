@@ -180,7 +180,7 @@ const MAX_QUEUE_SIZE: usize = 100;
 const HIGH_WATER_MARK: usize = 80;
 const LOW_WATER_MARK: usize = 20;
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum BackpressureState {
     Normal,
     Throttled,

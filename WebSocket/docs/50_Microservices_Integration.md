@@ -307,6 +307,7 @@ Here's a more modern implementation using Tokio, Tonic (gRPC), and Redis for mic
 // serde_json = "1"
 // tonic = "0.10"
 // uuid = { version = "1", features = ["v4"] }
+// chrono = "0.4"
 
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::{accept_async, tungstenite::Message};
@@ -370,7 +371,7 @@ impl MicroservicesBridge {
         let event_str = serde_json::to_string(event).unwrap();
         let full_channel = format!("events.{}", channel);
         
-        self.redis_conn.publish(&full_channel, event_str).await?;
+        let _: () = self.redis_conn.publish(&full_channel, event_str).await?;
         println!("Published event to channel: {}", full_channel);
         
         Ok(())
@@ -390,13 +391,13 @@ impl MicroservicesBridge {
         
         // Publish request
         let req_str = serde_json::to_string(&req)?;
-        self.redis_conn.publish(&request_channel, req_str).await?;
+        let _: () = self.redis_conn.publish(&request_channel, req_str).await?;
         
         // Wait for response (with timeout)
         let response: Vec<String> = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             self.redis_conn.blpop(&response_channel, 0.0)
-        ).await???;
+        ).await??;  // timeout -> redis error -> value
         
         if response.len() > 1 {
             Ok(serde_json::from_str(&response[1])?)

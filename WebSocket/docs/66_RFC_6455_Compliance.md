@@ -526,7 +526,7 @@ impl WebSocketFrame {
         };
         
         // Payload
-        if data.len() < offset + payload_len as usize {
+        if data.len().saturating_sub(offset) < payload_len as usize {  // overflow-safe
             return Err("Incomplete payload".to_string());
         }
         

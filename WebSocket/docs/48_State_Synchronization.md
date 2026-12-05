@@ -512,6 +512,7 @@ Rust implementation with Tokio async runtime and Redis for state synchronization
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
+use futures_util::StreamExt;
 use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
 use chrono::Utc;
@@ -572,7 +573,7 @@ impl StateManager {
         
         let mut conn = self.redis_client.get_multiplexed_async_connection().await?;
         let message = serde_json::to_string(&update)?;
-        conn.publish("state:sync", message).await?;
+        let _: () = conn.publish("state:sync", message).await?;
         
         println!("[{}] Set state: {} = {}", self.node_id, key, value);
         
@@ -638,7 +639,7 @@ impl StateManager {
         pubsub.subscribe("state:sync").await?;
         println!("[{}] Subscribed to state:sync channel", self.node_id);
         
-        let mut stream = pubsub.on_message();
+        let mut stream = Box::pin(pubsub.on_message());
         
         loop {
             match stream.next().await {
